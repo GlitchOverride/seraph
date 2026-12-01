@@ -17,8 +17,8 @@
     "typecheck": "tsc --project tsconfig.json --pretty false",
     "test": "node --test verifier/test/*.test.ts",
     "rust:fmt:check": "cargo fmt --manifest-path cli/Cargo.toml --all -- --check",
-    "rust:clippy": "cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings",
-    "rust:test": "cargo test --manifest-path cli/Cargo.toml"
+    "rust:clippy": "cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings",
+    "rust:test": "cargo test --manifest-path cli/Cargo.toml --locked"
   },
   "devDependencies": {
     "@types/node": "24.19.4",

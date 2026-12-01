@@ -30,9 +30,41 @@ pub fn hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     sha256::digest(&input)
 }
 
-pub fn verify_inclusion(leaf: [u8; 32], expected_root: [u8; 32], steps: &[ProofStep]) -> bool {
+pub fn expected_sides(leaf_index: u64, tree_size: u64) -> Vec<Side> {
+    let mut sides = Vec::new();
+    let mut cursor = leaf_index;
+    let mut level_size = tree_size;
+    while level_size > 1 {
+        if cursor % 2 == 1 {
+            sides.push(Side::Left);
+        } else if cursor + 1 < level_size {
+            sides.push(Side::Right);
+        }
+        cursor /= 2;
+        level_size = level_size.div_ceil(2);
+    }
+    sides
+}
+
+pub fn verify_inclusion(
+    leaf: [u8; 32],
+    expected_root: [u8; 32],
+    leaf_index: u64,
+    tree_size: u64,
+    steps: &[ProofStep],
+) -> bool {
+    if tree_size == 0 || leaf_index >= tree_size {
+        return false;
+    }
+    let expected = expected_sides(leaf_index, tree_size);
+    if steps.len() != expected.len() {
+        return false;
+    }
     let mut current = leaf;
-    for step in steps {
+    for (step, expected_side) in steps.iter().zip(expected) {
+        if step.side != expected_side {
+            return false;
+        }
         current = match step.side {
             Side::Left => hash_node(&step.hash, &current),
             Side::Right => hash_node(&current, &step.hash),

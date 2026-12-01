@@ -49,16 +49,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain (1.91.0)
+        uses: dtolnay/rust-toolchain@1.91.0
         with:
           components: rustfmt, clippy
 
       - name: Check rustfmt
-        run: npm run rust:fmt:check
+        run: cargo fmt --manifest-path cli/Cargo.toml --all -- --check
 
       - name: Run clippy
-        run: npm run rust:clippy
+        run: cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run cargo test
-        run: npm run rust:test
+        run: cargo test --manifest-path cli/Cargo.toml --locked

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://seraph-labs.invalid/schemas/v1/mcp-tools.schema.json",
   "title": "Seraph Public MCP Tool Schemas",
-  "description": "Public input and output schemas for Seraph MCP tools. Raw prompts, raw model outputs, customer PII, and secrets are strictly prohibited.",
+  "description": "Public input and output payload schemas for Seraph MCP tools. Raw prompts, raw model outputs, customer PII, and secrets are strictly prohibited.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "protocolRevisions", "tools"],
@@ -22,9 +22,9 @@
       "additionalProperties": false,
       "required": ["attest_agent_run", "verify_proof", "export_packet"],
       "properties": {
-        "attest_agent_run": { "$ref": "#/$defs/attestAgentRunTool" },
-        "verify_proof": { "$ref": "#/$defs/verifyProofTool" },
-        "export_packet": { "$ref": "#/$defs/exportPacketTool" }
+        "attest_agent_run": { "$ref": "#/$defs/attestAgentRunPayload" },
+        "verify_proof": { "$ref": "#/$defs/verifyProofPayload" },
+        "export_packet": { "$ref": "#/$defs/exportPacketPayload" }
       }
     }
   },
@@ -37,20 +37,49 @@
       "type": "string",
       "format": "date-time"
     },
-    "attestAgentRunTool": {
+    "merkleInclusionProof": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "description", "inputSchema", "outputSchema"],
+      "required": [
+        "schemaVersion",
+        "leafHash",
+        "leafIndex",
+        "treeSize",
+        "root",
+        "steps"
+      ],
       "properties": {
-        "name": { "const": "attest_agent_run" },
-        "description": { "type": "string" },
-        "inputSchema": {
+        "schemaVersion": { "const": "seraph.merkle-proof/v1" },
+        "leafHash": { "$ref": "#/$defs/hex64" },
+        "leafIndex": { "type": "integer", "minimum": 0 },
+        "treeSize": { "type": "integer", "minimum": 1 },
+        "root": { "$ref": "#/$defs/hex64" },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["position", "hash"],
+            "properties": {
+              "position": { "enum": ["left", "right"] },
+              "hash": { "$ref": "#/$defs/hex64" }
+            }
+          }
+        }
+      }
+    },
+    "attestAgentRunPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "output"],
+      "properties": {
+        "input": {
           "type": "object",
           "additionalProperties": false,
           "required": [
             "tenantCommitment",
             "runId",
-            "policyVersion",
+            "policyCommitment",
             "modelCommitment",
             "redactionCommitment",
             "evidenceDigest",
@@ -66,11 +95,7 @@
           "properties": {
             "tenantCommitment": { "$ref": "#/$defs/hex64" },
             "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
-            "policyVersion": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64
-            },
+            "policyCommitment": { "$ref": "#/$defs/hex64" },
             "modelCommitment": { "$ref": "#/$defs/hex64" },
             "redactionCommitment": { "$ref": "#/$defs/hex64" },
             "evidenceDigest": { "$ref": "#/$defs/hex64" },
@@ -101,7 +126,7 @@
             }
           }
         },
-        "outputSchema": {
+        "output": {
           "type": "object",
           "additionalProperties": false,
           "required": ["receiptId", "leafHash", "status"],
@@ -113,24 +138,22 @@
         }
       }
     },
-    "verifyProofTool": {
+    "verifyProofPayload": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "description", "inputSchema", "outputSchema"],
+      "required": ["input", "output"],
       "properties": {
-        "name": { "const": "verify_proof" },
-        "description": { "type": "string" },
-        "inputSchema": {
+        "input": {
           "type": "object",
           "additionalProperties": false,
           "required": ["merkleProof", "expectedRoot"],
           "properties": {
-            "merkleProof": { "type": "object" },
+            "merkleProof": { "$ref": "#/$defs/merkleInclusionProof" },
             "expectedRoot": { "$ref": "#/$defs/hex64" },
             "checkpointBlockHash": { "$ref": "#/$defs/hex64" }
           }
         },
-        "outputSchema": {
+        "output": {
           "type": "object",
           "additionalProperties": false,
           "required": ["verified", "checkedLayers", "limitations"],
@@ -148,14 +171,12 @@
         }
       }
     },
-    "exportPacketTool": {
+    "exportPacketPayload": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "description", "inputSchema", "outputSchema"],
+      "required": ["input", "output"],
       "properties": {
-        "name": { "const": "export_packet" },
-        "description": { "type": "string" },
-        "inputSchema": {
+        "input": {
           "type": "object",
           "additionalProperties": false,
           "required": ["receiptId", "disclosureScope"],
@@ -167,7 +188,7 @@
                 "enum": [
                   "modelCommitment",
                   "redactionCommitment",
-                  "policyVersion",
+                  "policyCommitment",
                   "humanApprovalRef"
                 ]
               },
@@ -175,14 +196,14 @@
             }
           }
         },
-        "outputSchema": {
+        "output": {
           "type": "object",
           "additionalProperties": false,
           "required": ["packetVersion", "receiptId", "merkleProof"],
           "properties": {
             "packetVersion": { "const": "seraph.audit-packet/v1" },
             "receiptId": { "type": "string" },
-            "merkleProof": { "type": "object" }
+            "merkleProof": { "$ref": "#/$defs/merkleInclusionProof" }
           }
         }
       }

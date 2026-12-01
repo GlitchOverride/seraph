@@ -10,6 +10,7 @@ export {
   canonicalizeJson,
   domainHashHex,
   evidenceSigningPayload,
+  expectedStepPositions,
   hashMerkleLeaf,
   hashMerkleNode,
   verifyInclusionProof,
