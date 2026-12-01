@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://seraph-labs.invalid/schemas/v1/mcp-tools.schema.json",
+  "title": "Seraph Public MCP Tool Schemas",
+  "description": "Public input and output schemas for Seraph MCP tools. Raw prompts, raw model outputs, customer PII, and secrets are strictly prohibited.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "protocolRevisions", "tools"],
+  "properties": {
+    "schemaVersion": {
+      "const": "seraph.mcp-tools/v1"
+    },
+    "protocolRevisions": {
+      "type": "array",
+      "items": {
+        "enum": ["2026-07-28", "2025-11-25"]
+      },
+      "minItems": 1
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attest_agent_run", "verify_proof", "export_packet"],
+      "properties": {
+        "attest_agent_run": { "$ref": "#/$defs/attestAgentRunTool" },
+        "verify_proof": { "$ref": "#/$defs/verifyProofTool" },
+        "export_packet": { "$ref": "#/$defs/exportPacketTool" }
+      }
+    }
+  },
+  "$defs": {
+    "hex64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "isoUtc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "attestAgentRunTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "inputSchema", "outputSchema"],
+      "properties": {
+        "name": { "const": "attest_agent_run" },
+        "description": { "type": "string" },
+        "inputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tenantCommitment",
+            "runId",
+            "policyVersion",
+            "modelCommitment",
+            "redactionCommitment",
+            "evidenceDigest",
+            "signerId",
+            "keyId",
+            "keyVersion",
+            "signatureAlgorithm",
+            "signatureEncoding",
+            "signatureBase64",
+            "authorizationRef",
+            "issuedAt"
+          ],
+          "properties": {
+            "tenantCommitment": { "$ref": "#/$defs/hex64" },
+            "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "policyVersion": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "modelCommitment": { "$ref": "#/$defs/hex64" },
+            "redactionCommitment": { "$ref": "#/$defs/hex64" },
+            "evidenceDigest": { "$ref": "#/$defs/hex64" },
+            "signerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "keyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "keyVersion": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "signatureAlgorithm": { "enum": ["ES256", "Ed25519"] },
+            "signatureEncoding": { "enum": ["asn1-der", "raw-64"] },
+            "signatureBase64": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 256
+            },
+            "authorizationRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "issuedAt": { "$ref": "#/$defs/isoUtc" },
+            "humanApprovalRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        },
+        "outputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["receiptId", "leafHash", "status"],
+          "properties": {
+            "receiptId": { "type": "string" },
+            "leafHash": { "$ref": "#/$defs/hex64" },
+            "status": { "enum": ["queued", "batched", "anchored"] }
+          }
+        }
+      }
+    },
+    "verifyProofTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "inputSchema", "outputSchema"],
+      "properties": {
+        "name": { "const": "verify_proof" },
+        "description": { "type": "string" },
+        "inputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["merkleProof", "expectedRoot"],
+          "properties": {
+            "merkleProof": { "type": "object" },
+            "expectedRoot": { "$ref": "#/$defs/hex64" },
+            "checkpointBlockHash": { "$ref": "#/$defs/hex64" }
+          }
+        },
+        "outputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verified", "checkedLayers", "limitations"],
+          "properties": {
+            "verified": { "type": "boolean" },
+            "checkedLayers": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "limitations": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "exportPacketTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "inputSchema", "outputSchema"],
+      "properties": {
+        "name": { "const": "export_packet" },
+        "description": { "type": "string" },
+        "inputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["receiptId", "disclosureScope"],
+          "properties": {
+            "receiptId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "disclosureScope": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "modelCommitment",
+                  "redactionCommitment",
+                  "policyVersion",
+                  "humanApprovalRef"
+                ]
+              },
+              "minItems": 1
+            }
+          }
+        },
+        "outputSchema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["packetVersion", "receiptId", "merkleProof"],
+          "properties": {
+            "packetVersion": { "const": "seraph.audit-packet/v1" },
+            "receiptId": { "type": "string" },
+            "merkleProof": { "type": "object" }
+          }
+        }
+      }
+    }
+  }
+}
