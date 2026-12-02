@@ -15,7 +15,11 @@
     "skipLibCheck": false,
     "types": ["node"]
   },
-  "include": ["verifier/**/*.ts", "eslint.config.mjs"],
+  "include": [
+    "verifier/**/*.ts",
+    "sdk/typescript/**/*.ts",
+    "eslint.config.mjs"
+  ],
   "exclude": [
     "**/node_modules",
     "**/dist",

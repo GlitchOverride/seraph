@@ -8,13 +8,16 @@ export {
 
 export {
   canonicalizeJson,
+  commitBlindedField,
   domainHashHex,
   evidenceSigningPayload,
   expectedStepPositions,
   hashMerkleLeaf,
   hashMerkleNode,
+  verifyAuditPacket,
   verifyInclusionProof,
   verifySignedEvidencePacket,
+  type AuditPacket,
   type DomainTag,
   type EvidenceClaims,
   type KeyRegistryEntry,
@@ -22,5 +25,8 @@ export {
   type MerkleProofStep,
   type SignatureAlgorithm,
   type SignedEvidencePacket,
+  type TrustedCheckpoint,
+  type TrustProfile,
   type VerificationResult,
+  type VerificationTrustInputs,
 } from "./verify.ts";

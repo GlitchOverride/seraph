@@ -42,6 +42,8 @@ export interface EvidenceClaims {
   readonly humanApprovalRef?: string;
 }
 
+export type TrustProfile = "local-undeployed-dev" | "finalized-network";
+
 export interface KeyRegistryEntry {
   readonly keyId: string;
   readonly keyVersion: string;
@@ -51,6 +53,39 @@ export interface KeyRegistryEntry {
   readonly revokedAt?: string;
   readonly revocationReason?: "superseded" | "compromised";
   readonly compromiseEffectiveAt?: string;
+  readonly protectionLevel?: string;
+}
+
+export interface TrustedCheckpoint {
+  readonly networkId: string;
+  readonly trustProfile: TrustProfile;
+  readonly contractAddress: string;
+  readonly batchSequence: number;
+  readonly merkleRoot: string;
+  readonly anchoredAt: string;
+  readonly finalizedAt: string;
+  readonly blockHeight: number;
+  readonly txId: string;
+  readonly verifierKeyHash: string;
+}
+
+export interface AuditPacket {
+  readonly schemaVersion: "seraph.audit-packet/v1";
+  readonly batchId: string;
+  readonly batchStatus: "finalized";
+  readonly attestationId: string;
+  readonly claims: EvidenceClaims;
+  readonly signatureAlgorithm: SignatureAlgorithm;
+  readonly signatureEncoding: "asn1-der" | "raw-64";
+  readonly signatureBase64: string;
+  readonly merkleProof: MerkleInclusionProof;
+  readonly anchor: TrustedCheckpoint;
+}
+
+export interface VerificationTrustInputs {
+  readonly keyRegistry: readonly KeyRegistryEntry[];
+  readonly trustedCheckpoint: TrustedCheckpoint;
+  readonly allowLocalDevTrust?: boolean;
 }
 
 export interface SignedEvidencePacket {
@@ -171,6 +206,23 @@ export function domainHashHex(
 
 export function hashMerkleLeaf(canonicalLeafPayload: string): string {
   return domainHashHex("seraph:v1:merkle-leaf", canonicalLeafPayload);
+}
+
+export function commitBlindedField(
+  fieldName: string,
+  value: unknown,
+  saltHex: string,
+): string {
+  if (!fieldName.trim()) {
+    throw new Error("fieldName must be a non-empty string");
+  }
+  assertHex32(saltHex, "saltHex");
+  const canonical = canonicalizeJson({
+    field: fieldName,
+    salt: saltHex,
+    value,
+  });
+  return domainHashHex("seraph:v1:field-commit", canonical);
 }
 
 export function hashMerkleNode(leftHex: string, rightHex: string): string {
@@ -389,5 +441,80 @@ export function verifySignedEvidencePacket(
     reasons.push("merkle inclusion proof failed verification");
   }
 
+  return { ok: reasons.length === 0, reasons };
+}
+
+function checkTrustedCheckpointBinding(
+  packetAnchor: TrustedCheckpoint,
+  trusted: TrustedCheckpoint,
+  reasons: string[],
+): void {
+  const bindings: readonly [string, unknown, unknown][] = [
+    ["networkId", packetAnchor.networkId, trusted.networkId],
+    ["trustProfile", packetAnchor.trustProfile, trusted.trustProfile],
+    ["contractAddress", packetAnchor.contractAddress, trusted.contractAddress],
+    ["batchSequence", packetAnchor.batchSequence, trusted.batchSequence],
+    ["merkleRoot", packetAnchor.merkleRoot, trusted.merkleRoot],
+    ["anchoredAt", packetAnchor.anchoredAt, trusted.anchoredAt],
+    ["finalizedAt", packetAnchor.finalizedAt, trusted.finalizedAt],
+    ["blockHeight", packetAnchor.blockHeight, trusted.blockHeight],
+    ["txId", packetAnchor.txId, trusted.txId],
+    ["verifierKeyHash", packetAnchor.verifierKeyHash, trusted.verifierKeyHash],
+  ];
+  for (const [field, actual, expected] of bindings) {
+    if (actual !== expected) {
+      reasons.push(`anchor.${field} does not match trusted checkpoint`);
+    }
+  }
+}
+
+/**
+ * Verifies a finalized `seraph.audit-packet/v1` against independently supplied
+ * key-registry and finalized-checkpoint trust inputs. A packet can never
+ * authenticate itself by supplying its own root, key registry, or finality.
+ */
+export function verifyAuditPacket(
+  packet: AuditPacket,
+  trustInputs: VerificationTrustInputs,
+): VerificationResult {
+  const reasons: string[] = [];
+  if (packet.schemaVersion !== "seraph.audit-packet/v1") {
+    reasons.push("unsupported audit packet schemaVersion");
+  }
+  if (packet.batchStatus !== "finalized") {
+    reasons.push("audit packet batchStatus must be finalized");
+  }
+  const trusted = trustInputs.trustedCheckpoint;
+  if (
+    trusted.trustProfile === "local-undeployed-dev" &&
+    trustInputs.allowLocalDevTrust !== true
+  ) {
+    reasons.push(
+      "local-undeployed-dev trust profile requires explicit allowLocalDevTrust=true",
+    );
+  }
+  if (!HEX_64_RE.test(trusted.merkleRoot)) {
+    reasons.push("trustedCheckpoint.merkleRoot must be 64 lowercase hex chars");
+  }
+  if (!HEX_64_RE.test(trusted.verifierKeyHash)) {
+    reasons.push(
+      "trustedCheckpoint.verifierKeyHash must be 64 lowercase hex chars",
+    );
+  }
+  checkTrustedCheckpointBinding(packet.anchor, trusted, reasons);
+
+  const inner = verifySignedEvidencePacket(
+    {
+      claims: packet.claims,
+      signatureAlgorithm: packet.signatureAlgorithm,
+      signatureEncoding: packet.signatureEncoding,
+      signatureBase64: packet.signatureBase64,
+      merkleProof: packet.merkleProof,
+      anchorFinalizedAt: trusted.finalizedAt,
+      trustedCheckpointRoot: trusted.merkleRoot,
+    },
+    trustInputs.keyRegistry,
+  );
+  reasons.push(...inner.reasons);
   return { ok: reasons.length === 0, reasons };
 }

@@ -2,9 +2,24 @@
 name = "seraph-cli"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
-description = "Seraph offline compliance-evidence verifier CLI (bootstrap scaffold)"
+rust-version = "1.88"
+description = "Seraph offline compliance-evidence verifier CLI"
 publish = false
+
+[[bin]]
+name = "seraph-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "seraph"
+path = "src/bin/seraph.rs"
+
+[dependencies]
+base64 = "0.23.1"
+ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "pem"] }
+p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [lints.rust]
 unsafe_code = "forbid"
