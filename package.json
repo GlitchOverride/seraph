@@ -1,0 +1,32 @@
+{
+  "name": "seraph",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Seraph public CLI, TypeScript SDK, public MCP schemas, offline verifier, and documentation",
+  "type": "module",
+  "workspaces": [
+    "verifier"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "format": "prettier --config .prettierrc.json --no-editorconfig --ignore-path .gitignore --ignore-path .prettierignore --write \"**/*.{js,mjs,cjs,ts,mts,cts,json,yml,yaml,md}\"",
+    "format:check": "prettier --config .prettierrc.json --no-editorconfig --ignore-path .gitignore --ignore-path .prettierignore --check \"**/*.{js,mjs,cjs,ts,mts,cts,json,yml,yaml,md}\"",
+    "lint": "eslint . --no-fix --no-inline-config --max-warnings 0",
+    "typecheck": "tsc --project tsconfig.json --pretty false",
+    "test": "node --test verifier/test/*.test.ts",
+    "rust:fmt:check": "cargo fmt --manifest-path cli/Cargo.toml --all -- --check",
+    "rust:clippy": "cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings",
+    "rust:test": "cargo test --manifest-path cli/Cargo.toml --locked"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "eslint": "10.14.0",
+    "eslint-plugin-sonarjs": "4.2.3",
+    "globals": "17.14.0",
+    "prettier": "3.10.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.72.1"
+  }
+}

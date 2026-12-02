@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+target/
+
+# Never commit secrets or local env files into this PUBLIC repository
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.prover
+tmp/

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.glitchoverride/seraph",
+  "title": "Seraph Compliance Evidence MCP Server (Template - Unpublished)",
+  "description": "Public MCP registry metadata template for Seraph AI compliance-evidence attestation, verification, and audit-packet export over Streamable HTTP with OAuth 2.1.",
+  "repository": {
+    "url": "https://github.com/GlitchOverride/seraph",
+    "source": "github"
+  },
+  "version": "0.1.0-bootstrap",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.example.invalid/mcp"
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "status": "unpublished-bootstrap-template",
+      "protocolRevisions": ["2026-07-28", "2025-11-25"],
+      "authorization": {
+        "standard": "OAuth 2.1",
+        "protectedResourceMetadata": "RFC 9728",
+        "resourceIndicators": "RFC 8707",
+        "issuerIdentification": "RFC 9207"
+      }
+    }
+  }
+}

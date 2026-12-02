@@ -1,0 +1,35 @@
+# `seraph` (PUBLIC)
+
+Public CLI, TypeScript SDK roadmap, public MCP tool schemas, offline verifier, and public documentation for **Seraph** (by Seraph Labs) — an AI compliance-evidence and audit-trail platform targeting Midnight (Ledger 9).
+
+> **Bootstrap Status:** This repository establishes public specifications, offline verification primitives, MCP schemas, and clean TypeScript + Rust tooling. No contracts are deployed, no live endpoints are published, and no packages are published to npm, crates.io, or the MCP Registry.
+
+## What Seraph Proves (and What It Does Not)
+
+- **Established by offline verification:** canonical payload digest integrity (RFC 8785 JCS + `seraph:v1:*` NUL-delimited domain separation), valid enterprise KMS/signer signature (`P-256` ASN.1 DER mandatory HSM profile or opt-in `Ed25519`, with explicit curve/key-type validation) under a pinned key version and validity/compromise window, and a valid domain-separated Merkle inclusion proof matching a trusted finalized root checkpoint. Full Midnight checkpoint metadata and verifier-key epoch binding activate once `contracts/seraph-anchor` exports release-bound verifier material.
+- **NOT established by commitments or signatures alone:** a signed self-report or anchored Merkle leaf does **not** by itself prove that an unmonitored external AI model obeyed policy or that no off-record runs were omitted. Those guarantees require trusted gateway instrumentation, monotonic sequencing, and explicit human approval countersignatures.
+- **Selective disclosure boundary:** Midnight wallet viewing keys (`mn_shield-esk*`) decrypt **only** incoming shielded ZSwap coin outputs and cannot decrypt contract private state or compliance evidence. Seraph selective disclosure uses 256-bit salted commitments and scoped off-chain disclosure packets with Merkle inclusion proofs.
+- **Regulatory disclaimer:** Regulatory framework mappings (e.g., SOC 2, ISO/IEC 42001, EU AI Act) are **evidence mappings**, never automatic legal certification.
+
+See [`docs/README.md`](docs/README.md) for the full public verification specification, data boundaries, and MCP protocol details.
+
+## Repository Layout & Roadmap
+
+- [`cli/`](cli/Cargo.toml) — Rust offline verifier CLI (`seraph-cli`, pure-std deterministic SHA-256 + domain-separated Merkle inclusion proof verification scaffold).
+- [`verifier/`](verifier/package.json) — TypeScript offline verification library (JCS canonicalization, blinded commitments, Merkle inclusion proofs, `ES256`/`Ed25519` signature & key-lifecycle verification, and incoming public-artifact manifest boundary checks).
+- [`mcp/`](mcp/tools.schema.json) — Public MCP tool JSON schemas (`attest_agent_run`, `verify_proof`, `export_packet`) and unpublished official MCP Registry `server.template.json`.
+- [`docs/README.md`](docs/README.md) — Canonical public verification and protocol specification.
+- `sdk/typescript/` _(roadmap — added when SDK implementation starts)_ — Planned TypeScript client SDK for `/v1/attest`, `/v1/batches`, `/v1/verify`, and `/v1/keys`.
+
+## Development & Verification
+
+```sh
+npm ci
+npm run format:check
+npm run lint
+npm run typecheck
+npm test
+npm run rust:fmt:check
+npm run rust:clippy
+npm run rust:test
+```
