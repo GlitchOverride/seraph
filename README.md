@@ -1,6 +1,6 @@
 # `seraph` (PUBLIC)
 
-Public CLI, TypeScript SDK roadmap, public MCP tool schemas, offline verifier, and public documentation for **Seraph** (by Seraph Labs) — an AI compliance-evidence and audit-trail platform targeting Midnight (Ledger 9).
+Public CLI, TypeScript SDK, public MCP tool schemas, offline verifier, and public documentation for **Seraph** (by Seraph Labs) — an AI compliance-evidence and audit-trail platform targeting Midnight (Ledger 9).
 
 > **Bootstrap Status:** This repository establishes public specifications, offline verification primitives, MCP schemas, and clean TypeScript + Rust tooling. No contracts are deployed, no live endpoints are published, and no packages are published to npm, crates.io, or the MCP Registry.
 

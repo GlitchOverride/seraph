@@ -2,45 +2,52 @@
 //! against independently supplied key-registry and finalized-checkpoint trust
 //! inputs using maintained `RustCrypto` (`p256`, `ed25519-dalek`) and `serde_json`.
 
-use std::fs;
+use std::fs::File;
+use std::io::Read as _;
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use ed25519_dalek::{
-    Signature as Ed25519Signature, Verifier as _, VerifyingKey as Ed25519VerifyingKey,
-};
-use p256::ecdsa::{DerSignature, VerifyingKey as P256VerifyingKey};
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519VerifyingKey};
+use p256::ecdsa::{DerSignature, VerifyingKey as P256VerifyingKey, signature::Verifier as _};
 use p256::pkcs8::DecodePublicKey as _;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::{jcs, merkle, sha256};
 
 const EVIDENCE_DOMAIN: &[u8] = b"seraph:v1:evidence\0";
+const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Rejects explicit JSON `null` on optional string fields so omitted fields
+/// deserialize as `None` while `"field": null` fails closed (matching TS).
+fn deserialize_non_null_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyRegistryEntry {
     pub key_id: String,
     pub key_version: String,
     pub algorithm: String,
     pub public_key_pem: String,
     pub valid_from: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
     pub revoked_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
     pub revocation_reason: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
     pub compromise_effective_at: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum KeyRegistryFile {
-    List(Vec<KeyRegistryEntry>),
-    Wrapped { signers: Vec<KeyRegistryEntry> },
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
+    pub protection_level: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrustedCheckpoint {
     pub network_id: String,
     pub trust_profile: String,
@@ -55,21 +62,14 @@ pub struct TrustedCheckpoint {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum CheckpointFile {
-    Direct(TrustedCheckpoint),
-    Wrapped { anchor: TrustedCheckpoint },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MerkleProofStepJson {
     position: String,
     hash: String,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MerkleInclusionProofJson {
     schema_version: String,
     leaf_hash: String,
@@ -80,7 +80,7 @@ struct MerkleInclusionProofJson {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuditPacket {
     pub schema_version: String,
     pub batch_id: String,
@@ -112,15 +112,25 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
     }
 }
 
+fn parse_fixed_ascii_u32(raw: &str, expected_len: usize) -> Option<u32> {
+    if raw.len() != expected_len || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u32>().ok()
+}
+
 /// Parses strict `YYYY-MM-DDTHH:MM:SS(.fff)?Z` into Unix milliseconds.
 pub fn parse_strict_iso_utc_ms(raw: &str) -> Option<i64> {
     let body = raw.strip_suffix('Z')?;
     let (date_part, time_full) = body.split_once('T')?;
+    if date_part.len() != 10 {
+        return None;
+    }
     let mut date_iter = date_part.split('-');
-    let year: i64 = date_iter.next()?.parse().ok()?;
-    let month: u32 = date_iter.next()?.parse().ok()?;
-    let day: u32 = date_iter.next()?.parse().ok()?;
-    if date_iter.next().is_some() || date_part.len() != 10 {
+    let year = i64::from(parse_fixed_ascii_u32(date_iter.next()?, 4)?);
+    let month = parse_fixed_ascii_u32(date_iter.next()?, 2)?;
+    let day = parse_fixed_ascii_u32(date_iter.next()?, 2)?;
+    if date_iter.next().is_some() {
         return None;
     }
     let max_day = days_in_month(year, month)?;
@@ -134,7 +144,7 @@ pub fn parse_strict_iso_utc_ms(raw: &str) -> Option<i64> {
                 return None;
             }
             let padded = format!("{frac:0<3}");
-            let ms: i64 = padded[..3].parse().ok()?;
+            let ms = i64::from(parse_fixed_ascii_u32(&padded[..3], 3)?);
             (hms_part, ms)
         }
         None => (time_full, 0),
@@ -143,9 +153,9 @@ pub fn parse_strict_iso_utc_ms(raw: &str) -> Option<i64> {
         return None;
     }
     let mut hms_iter = hms.split(':');
-    let hour: i64 = hms_iter.next()?.parse().ok()?;
-    let minute: i64 = hms_iter.next()?.parse().ok()?;
-    let second: i64 = hms_iter.next()?.parse().ok()?;
+    let hour = i64::from(parse_fixed_ascii_u32(hms_iter.next()?, 2)?);
+    let minute = i64::from(parse_fixed_ascii_u32(hms_iter.next()?, 2)?);
+    let second = i64::from(parse_fixed_ascii_u32(hms_iter.next()?, 2)?);
     if hms_iter.next().is_some() || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
@@ -167,6 +177,42 @@ pub fn parse_strict_iso_utc_ms(raw: &str) -> Option<i64> {
     Some(total_seconds * 1_000 + frac_ms)
 }
 
+fn check_compromised_lifecycle(
+    entry: &KeyRegistryEntry,
+    anchor_ms: i64,
+    reasons: &mut Vec<String>,
+) {
+    let comp_ms = if let Some(raw) = entry.compromise_effective_at.as_deref() {
+        let Some(ms) = parse_strict_iso_utc_ms(raw) else {
+            reasons.push("invalid compromiseEffectiveAt timestamp".to_string());
+            return;
+        };
+        Some(ms)
+    } else {
+        None
+    };
+    let rev_ms = if let Some(raw) = entry.revoked_at.as_deref() {
+        let Some(ms) = parse_strict_iso_utc_ms(raw) else {
+            reasons.push("invalid revokedAt timestamp".to_string());
+            return;
+        };
+        Some(ms)
+    } else {
+        None
+    };
+    let earliest_ms = match (comp_ms, rev_ms) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => {
+            reasons.push("invalid compromiseEffectiveAt/revokedAt timestamp".to_string());
+            return;
+        }
+    };
+    if anchor_ms >= earliest_ms {
+        reasons.push("signing key was compromised at or before anchor timestamp".to_string());
+    }
+}
+
 fn check_key_lifecycle(entry: &KeyRegistryEntry, anchor_ms: i64, reasons: &mut Vec<String>) {
     match parse_strict_iso_utc_ms(&entry.valid_from) {
         Some(valid_from_ms) if anchor_ms >= valid_from_ms => {}
@@ -179,34 +225,26 @@ fn check_key_lifecycle(entry: &KeyRegistryEntry, anchor_ms: i64, reasons: &mut V
         return;
     }
     match entry.revocation_reason.as_deref() {
-        Some("compromised") => {
-            let effective = entry
-                .compromise_effective_at
+        Some("compromised") => check_compromised_lifecycle(entry, anchor_ms, reasons),
+        Some("superseded") => {
+            if entry.compromise_effective_at.is_some() {
+                reasons.push(
+                    "superseded key record must not specify compromiseEffectiveAt".to_string(),
+                );
+                return;
+            }
+            match entry
+                .revoked_at
                 .as_deref()
-                .or(entry.revoked_at.as_deref());
-            match effective.and_then(parse_strict_iso_utc_ms) {
-                Some(eff_ms) if anchor_ms >= eff_ms => {
-                    reasons.push(
-                        "signing key was compromised at or before anchor timestamp".to_string(),
-                    );
+                .and_then(parse_strict_iso_utc_ms)
+            {
+                Some(rev_ms) if anchor_ms >= rev_ms => {
+                    reasons.push("signing key was already superseded at anchor time".to_string());
                 }
                 Some(_) => {}
-                None => {
-                    reasons.push("invalid compromiseEffectiveAt/revokedAt timestamp".to_string());
-                }
+                None => reasons.push("invalid revokedAt timestamp for superseded key".to_string()),
             }
         }
-        Some("superseded") => match entry
-            .revoked_at
-            .as_deref()
-            .and_then(parse_strict_iso_utc_ms)
-        {
-            Some(rev_ms) if anchor_ms >= rev_ms => {
-                reasons.push("signing key was already superseded at anchor time".to_string());
-            }
-            Some(_) => {}
-            None => reasons.push("invalid revokedAt timestamp for superseded key".to_string()),
-        },
         _ => reasons
             .push("key revocation record missing explicit valid revocationReason".to_string()),
     }
@@ -232,6 +270,9 @@ fn verify_signature_bytes(
     let Ok(sig_bytes) = BASE64_STD.decode(packet.signature_base64.as_bytes()) else {
         return false;
     };
+    if BASE64_STD.encode(&sig_bytes) != packet.signature_base64 {
+        return false;
+    }
 
     if entry.algorithm == "ES256" {
         let Ok(verifying_key) = P256VerifyingKey::from_public_key_pem(&entry.public_key_pem) else {
@@ -250,7 +291,111 @@ fn verify_signature_bytes(
             return false;
         };
         let signature = Ed25519Signature::from_bytes(&raw_sig);
-        verifying_key.verify(signing_payload, &signature).is_ok()
+        verifying_key
+            .verify_strict(signing_payload, &signature)
+            .is_ok()
+    }
+}
+
+fn validate_trusted_checkpoint(
+    trusted: &TrustedCheckpoint,
+    allow_local_dev_trust: bool,
+    reasons: &mut Vec<String>,
+) -> Option<i64> {
+    match trusted.trust_profile.as_str() {
+        "finalized-network" => {}
+        "local-undeployed-dev" => {
+            if !allow_local_dev_trust {
+                reasons.push(
+                    "local-undeployed-dev trust profile requires explicit --allow-local-dev-trust"
+                        .to_string(),
+                );
+            }
+        }
+        other => reasons.push(format!(
+            "unsupported trustedCheckpoint.trustProfile: {other}"
+        )),
+    }
+    if trusted.network_id.trim().is_empty() {
+        reasons.push("trustedCheckpoint.networkId must be non-empty".to_string());
+    }
+    if trusted.contract_address.trim().is_empty() {
+        reasons.push("trustedCheckpoint.contractAddress must be non-empty".to_string());
+    }
+    if trusted.tx_id.trim().is_empty() {
+        reasons.push("trustedCheckpoint.txId must be non-empty".to_string());
+    }
+    if trusted.batch_sequence < 1 {
+        reasons.push("trustedCheckpoint.batchSequence must be >= 1".to_string());
+    }
+    if sha256::from_hex(&trusted.merkle_root).is_err() {
+        reasons.push("trustedCheckpoint.merkleRoot must be 64 lowercase hex chars".to_string());
+    }
+    if sha256::from_hex(&trusted.verifier_key_hash).is_err() {
+        reasons
+            .push("trustedCheckpoint.verifierKeyHash must be 64 lowercase hex chars".to_string());
+    }
+    let anchored_ms = parse_strict_iso_utc_ms(&trusted.anchored_at);
+    if anchored_ms.is_none() {
+        reasons.push("invalid trustedCheckpoint.anchoredAt UTC ISO-8601 timestamp".to_string());
+    }
+    let finalized_ms = parse_strict_iso_utc_ms(&trusted.finalized_at);
+    if finalized_ms.is_none() {
+        reasons.push("invalid trustedCheckpoint.finalizedAt UTC ISO-8601 timestamp".to_string());
+    }
+    if let (Some(anc), Some(fin)) = (anchored_ms, finalized_ms)
+        && anc > fin
+    {
+        reasons.push("trustedCheckpoint.anchoredAt cannot exceed finalizedAt".to_string());
+    }
+    finalized_ms
+}
+
+fn validate_claims_fields(claims_obj: &serde_json::Map<String, Value>, reasons: &mut Vec<String>) {
+    for field in [
+        "tenantCommitment",
+        "policyCommitment",
+        "modelCommitment",
+        "redactionCommitment",
+        "evidenceDigest",
+    ] {
+        let valid = claims_obj
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|raw| sha256::from_hex(raw).is_ok());
+        if !valid {
+            reasons.push(format!(
+                "claims.{field} must be 64 lowercase hex characters"
+            ));
+        }
+    }
+    for field in [
+        "runId",
+        "signerId",
+        "keyId",
+        "keyVersion",
+        "authorizationRef",
+    ] {
+        let valid = claims_obj
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|raw| !raw.trim().is_empty());
+        if !valid {
+            reasons.push(format!("claims.{field} must be a non-empty string"));
+        }
+    }
+    if let Some(approval) = claims_obj.get("humanApprovalRef")
+        && approval.as_str().is_none_or(|raw| raw.trim().is_empty())
+    {
+        reasons.push("claims.humanApprovalRef must be a non-empty string".to_string());
+    }
+    let issued_at_ok = claims_obj
+        .get("issuedAt")
+        .and_then(Value::as_str)
+        .and_then(parse_strict_iso_utc_ms)
+        .is_some();
+    if !issued_at_ok {
+        reasons.push("invalid claims.issuedAt UTC ISO-8601 timestamp".to_string());
     }
 }
 
@@ -356,34 +501,15 @@ pub fn verify_audit_packet(
     if packet.batch_id.trim().is_empty() || packet.attestation_id.trim().is_empty() {
         reasons.push("audit packet batchId and attestationId must be non-empty".to_string());
     }
-    if trusted.trust_profile == "local-undeployed-dev" && !allow_local_dev_trust {
-        reasons.push(
-            "local-undeployed-dev trust profile requires explicit --allow-local-dev-trust"
-                .to_string(),
-        );
-    }
-    if sha256::from_hex(&trusted.verifier_key_hash).is_err() {
-        reasons
-            .push("trustedCheckpoint.verifierKeyHash must be 64 lowercase hex chars".to_string());
-    }
-    let finalized_ms = parse_strict_iso_utc_ms(&trusted.finalized_at);
-    if finalized_ms.is_none() {
-        reasons.push("invalid trustedCheckpoint.finalizedAt UTC ISO-8601 timestamp".to_string());
-    }
+
+    let finalized_ms = validate_trusted_checkpoint(trusted, allow_local_dev_trust, &mut reasons);
     check_checkpoint_binding(&packet.anchor, trusted, &mut reasons);
 
     let Some(claims_obj) = packet.claims.as_object() else {
         reasons.push("claims must be a JSON object".to_string());
         return VerificationOutcome { ok: false, reasons };
     };
-    let issued_at_ok = claims_obj
-        .get("issuedAt")
-        .and_then(Value::as_str)
-        .and_then(parse_strict_iso_utc_ms)
-        .is_some();
-    if !issued_at_ok {
-        reasons.push("invalid claims.issuedAt UTC ISO-8601 timestamp".to_string());
-    }
+    validate_claims_fields(claims_obj, &mut reasons);
 
     let canonical_claims = match jcs::canonicalize(&packet.claims) {
         Ok(val) => val,
@@ -393,24 +519,35 @@ pub fn verify_audit_packet(
         }
     };
 
-    let key_id = claims_obj
-        .get("keyId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let key_version = claims_obj
-        .get("keyVersion")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let matches: Vec<&KeyRegistryEntry> = key_registry
-        .iter()
-        .filter(|entry| entry.key_id == key_id && entry.key_version == key_version)
-        .collect();
+    let key_id = claims_obj.get("keyId").and_then(Value::as_str);
+    let key_version = claims_obj.get("keyVersion").and_then(Value::as_str);
+    let matches: Vec<&KeyRegistryEntry> = match (key_id, key_version) {
+        (Some(kid), Some(kver)) if !kid.trim().is_empty() && !kver.trim().is_empty() => {
+            key_registry
+                .iter()
+                .filter(|entry| entry.key_id == kid && entry.key_version == kver)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+
     if matches.is_empty() {
         reasons.push("matching keyId/keyVersion not found in trusted key registry".to_string());
     } else if matches.len() > 1 {
         reasons.push("duplicate keyId/keyVersion entries in trusted key registry".to_string());
     } else {
         let entry = matches[0];
+        if entry.protection_level.as_deref() == Some("LOCAL_DEV_SOFTWARE")
+            && (!allow_local_dev_trust || trusted.trust_profile != "local-undeployed-dev")
+        {
+            reasons.push(
+                "LOCAL_DEV_SOFTWARE signing key requires local-undeployed-dev trustProfile and explicit --allow-local-dev-trust"
+                    .to_string(),
+            );
+        }
+        if entry.algorithm != packet.signature_algorithm {
+            reasons.push("signatureAlgorithm does not match key registry algorithm".to_string());
+        }
         if let Some(ms) = finalized_ms {
             check_key_lifecycle(entry, ms, &mut reasons);
         }
@@ -435,32 +572,78 @@ pub fn verify_audit_packet(
     }
 }
 
+fn read_bounded_utf8(path: &Path, label: &str) -> Result<String, String> {
+    let file = File::open(path).map_err(|err| format!("failed to read {label} file: {err}"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read {label} file: {err}"))?;
+    if buf.len() as u64 > MAX_INPUT_BYTES {
+        return Err(format!(
+            "{label} file exceeds maximum allowed size ({MAX_INPUT_BYTES} bytes)"
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| format!("{label} file is not valid UTF-8: {err}"))
+}
+
+fn parse_key_registry_json(raw: &str) -> Result<Vec<KeyRegistryEntry>, String> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|err| format!("invalid key registry JSON: {err}"))?;
+    match value {
+        Value::Array(_) => serde_json::from_value(value)
+            .map_err(|err| format!("invalid key registry array: {err}")),
+        Value::Object(mut map) => {
+            let Some(signers) = map.remove("signers") else {
+                return Err("key registry object must contain a \"signers\" array".to_string());
+            };
+            if !map.is_empty() {
+                return Err(
+                    "key registry wrapper object contains unexpected top-level fields".to_string(),
+                );
+            }
+            serde_json::from_value(signers)
+                .map_err(|err| format!("invalid key registry \"signers\" array: {err}"))
+        }
+        _ => Err("key registry JSON must be an array or {\"signers\": [...]} object".to_string()),
+    }
+}
+
+fn parse_checkpoint_json(raw: &str) -> Result<TrustedCheckpoint, String> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|err| format!("invalid checkpoint JSON: {err}"))?;
+    match value {
+        Value::Object(mut map) if map.contains_key("anchor") => {
+            let anchor = map
+                .remove("anchor")
+                .ok_or_else(|| "missing anchor field".to_string())?;
+            serde_json::from_value(anchor)
+                .map_err(|err| format!("invalid wrapped checkpoint \"anchor\": {err}"))
+        }
+        Value::Object(_) => {
+            serde_json::from_value(value).map_err(|err| format!("invalid checkpoint JSON: {err}"))
+        }
+        _ => Err(
+            "checkpoint JSON must be a checkpoint object or batch response containing \"anchor\""
+                .to_string(),
+        ),
+    }
+}
+
 pub fn load_and_verify_files(
     packet_path: &Path,
     registry_path: &Path,
     checkpoint_path: &Path,
     allow_local_dev_trust: bool,
 ) -> Result<VerificationOutcome, String> {
-    let packet_raw = fs::read_to_string(packet_path)
-        .map_err(|err| format!("failed to read packet file: {err}"))?;
-    let registry_raw = fs::read_to_string(registry_path)
-        .map_err(|err| format!("failed to read key registry file: {err}"))?;
-    let checkpoint_raw = fs::read_to_string(checkpoint_path)
-        .map_err(|err| format!("failed to read checkpoint file: {err}"))?;
+    let packet_raw = read_bounded_utf8(packet_path, "packet")?;
+    let registry_raw = read_bounded_utf8(registry_path, "key registry")?;
+    let checkpoint_raw = read_bounded_utf8(checkpoint_path, "checkpoint")?;
 
     let packet: AuditPacket =
         serde_json::from_str(&packet_raw).map_err(|err| format!("invalid packet JSON: {err}"))?;
-    let registry_file: KeyRegistryFile = serde_json::from_str(&registry_raw)
-        .map_err(|err| format!("invalid key registry JSON: {err}"))?;
-    let checkpoint_file: CheckpointFile = serde_json::from_str(&checkpoint_raw)
-        .map_err(|err| format!("invalid checkpoint JSON: {err}"))?;
+    let keys = parse_key_registry_json(&registry_raw)?;
+    let checkpoint = parse_checkpoint_json(&checkpoint_raw)?;
 
-    let keys = match registry_file {
-        KeyRegistryFile::List(list) | KeyRegistryFile::Wrapped { signers: list } => list,
-    };
-    let checkpoint = match checkpoint_file {
-        CheckpointFile::Direct(cp) | CheckpointFile::Wrapped { anchor: cp } => cp,
-    };
     Ok(verify_audit_packet(
         &packet,
         &keys,

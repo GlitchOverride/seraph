@@ -24,7 +24,7 @@ fn run(args: &[String]) -> CliOutcome {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") if args.len() == 1 => CliOutcome::Success(usage_text()),
         Some("--version" | "-V") if args.len() == 1 => {
-            CliOutcome::Success(format!("seraph-cli {}", env!("CARGO_PKG_VERSION")))
+            CliOutcome::Success(format!("seraph {}", env!("CARGO_PKG_VERSION")))
         }
         Some("verify") => run_verify_packet(&args[1..]),
         Some("hash-leaf") if args.len() == 2 => {
@@ -33,6 +33,24 @@ fn run(args: &[String]) -> CliOutcome {
         Some("verify-merkle") => run_verify_merkle(&args[1..]),
         _ => CliOutcome::UsageError("invalid command or arguments".to_string()),
     }
+}
+
+fn parse_path_flag(
+    flag: &str,
+    slot: &mut Option<PathBuf>,
+    next_val: Option<&String>,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate {flag} option"));
+    }
+    let Some(val) = next_val else {
+        return Err(format!("{flag} requires a file path"));
+    };
+    if val.trim().is_empty() || val.starts_with("--") {
+        return Err(format!("{flag} requires a valid file path (got \"{val}\")"));
+    }
+    *slot = Some(PathBuf::from(val));
+    Ok(())
 }
 
 fn run_verify_packet(args: &[String]) -> CliOutcome {
@@ -45,29 +63,33 @@ fn run_verify_packet(args: &[String]) -> CliOutcome {
     while idx < args.len() {
         match args[idx].as_str() {
             "--packet" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return CliOutcome::UsageError("--packet requires a file path".to_string());
-                };
-                packet_path = Some(PathBuf::from(val));
+                if let Err(err) = parse_path_flag("--packet", &mut packet_path, args.get(idx + 1)) {
+                    return CliOutcome::UsageError(err);
+                }
                 idx += 2;
             }
             "--key-registry" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return CliOutcome::UsageError(
-                        "--key-registry requires a file path".to_string(),
-                    );
-                };
-                registry_path = Some(PathBuf::from(val));
+                if let Err(err) =
+                    parse_path_flag("--key-registry", &mut registry_path, args.get(idx + 1))
+                {
+                    return CliOutcome::UsageError(err);
+                }
                 idx += 2;
             }
             "--checkpoint" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return CliOutcome::UsageError("--checkpoint requires a file path".to_string());
-                };
-                checkpoint_path = Some(PathBuf::from(val));
+                if let Err(err) =
+                    parse_path_flag("--checkpoint", &mut checkpoint_path, args.get(idx + 1))
+                {
+                    return CliOutcome::UsageError(err);
+                }
                 idx += 2;
             }
             "--allow-local-dev-trust" => {
+                if allow_local_dev_trust {
+                    return CliOutcome::UsageError(
+                        "duplicate --allow-local-dev-trust option".to_string(),
+                    );
+                }
                 allow_local_dev_trust = true;
                 idx += 1;
             }
@@ -197,7 +219,7 @@ mod tests {
         let sig: DerSignature = signing_key.sign(&signing_payload);
         let sig_b64 = BASE64_STD.encode(sig.as_bytes());
         let leaf_hex = sha256::to_hex(&merkle::hash_leaf(canonical.as_bytes()));
-        let vk_hash = "876c15a46043cb6bf846d00a6f358b513b336cc0428527fd31ad2dd81a221577";
+        let vk_hash = "ff".repeat(32);
 
         let checkpoint_json = json!({
             "networkId": "undeployed",
@@ -338,10 +360,191 @@ mod tests {
             revoked_at: Some("2026-12-02T19:06:00Z".to_string()),
             revocation_reason: Some("compromised".to_string()),
             compromise_effective_at: Some("2026-12-02T19:00:00Z".to_string()),
+            protection_level: None,
         }];
         assert!(
             !verify_packet::verify_audit_packet(&packet, &compromised_registry, &checkpoint, true)
                 .ok
         );
+    }
+
+    #[test]
+    fn enforces_jcs_rfc8785_numbers_strict_iso_and_hardened_trust_controls() {
+        // RFC 8785 §3.2.2.3 ES6 Number::toString parity vectors + UTF-16 key ordering.
+        let jcs_val: serde_json::Value = serde_json::from_str(
+            r#"{"z":1.0,"negZero":-0.0,"e20":1e20,"e21":1e21,"em6":1e-6,"em7":1e-7,"big":9007199254740993}"#,
+        )
+        .expect("parse jcs fixture");
+        assert_eq!(
+            jcs::canonicalize(&jcs_val).expect("canonicalize"),
+            r#"{"big":9007199254740992,"e20":100000000000000000000,"e21":1e+21,"em6":0.000001,"em7":1e-7,"negZero":0,"z":1}"#
+        );
+        // UTF-16 code unit ordering: U+10000 (surrogate 0xD800) sorts BEFORE U+E000.
+        let utf16_val = json!({ "\u{E000}": 1, "\u{10000}": 2 });
+        assert_eq!(
+            jcs::canonicalize(&utf16_val).expect("utf16 sort"),
+            "{\"\u{10000}\":2,\"\u{E000}\":1}"
+        );
+
+        // Strict ISO-8601 UTC rejects negative/signed/bad-width fields.
+        assert!(verify_packet::parse_strict_iso_utc_ms("2026-12-02T19:05:18Z").is_some());
+        assert!(verify_packet::parse_strict_iso_utc_ms("2026-12-02T-1:-2:-3Z").is_none());
+        assert!(verify_packet::parse_strict_iso_utc_ms("2026-+1-+1T00:00:00Z").is_none());
+        assert!(verify_packet::parse_strict_iso_utc_ms("2026-1-001T1:2:0003Z").is_none());
+
+        // Unknown trustProfile fails closed (P0); LOCAL_DEV_SOFTWARE fails under finalized-network (P1);
+        // anchoredAt > finalizedAt fails (P1); revokedAt < compromiseEffectiveAt fails (P1).
+        let (mut packet, mut registry, mut checkpoint) = build_signed_p256_fixture();
+        packet.anchor.trust_profile = "unknown-profile".to_string();
+        checkpoint.trust_profile = "unknown-profile".to_string();
+        assert!(!verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, true).ok);
+
+        packet.anchor.trust_profile = "finalized-network".to_string();
+        checkpoint.trust_profile = "finalized-network".to_string();
+        registry[0].protection_level = Some("LOCAL_DEV_SOFTWARE".to_string());
+        assert!(!verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, true).ok);
+
+        registry[0].protection_level = Some("AWS_KMS".to_string());
+        assert!(verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, false).ok);
+
+        packet.anchor.anchored_at = "2026-12-02T19:10:00Z".to_string();
+        checkpoint.anchored_at = "2026-12-02T19:10:00Z".to_string();
+        assert!(!verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, false).ok);
+
+        packet.anchor.anchored_at = "2026-12-02T19:05:00Z".to_string();
+        checkpoint.anchored_at = "2026-12-02T19:05:00Z".to_string();
+        registry[0].revocation_reason = Some("compromised".to_string());
+        registry[0].revoked_at = Some("2026-12-02T19:00:00Z".to_string());
+        registry[0].compromise_effective_at = Some("2026-12-02T19:30:00Z".to_string());
+        assert!(!verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, false).ok);
+    }
+
+    fn build_ed25519_fixture_json() -> (serde_json::Value, serde_json::Value, serde_json::Value) {
+        use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
+        use p256::pkcs8::EncodePublicKey as _;
+
+        let ed_sk = EdSigningKey::from_bytes(&[9u8; 32]);
+        let ed_pem = ed_sk
+            .verifying_key()
+            .to_public_key_pem(p256::pkcs8::LineEnding::LF)
+            .expect("Ed25519 SPKI PEM");
+        let claims = json!({
+            "tenantCommitment": "11".repeat(32),
+            "runId": "run-ed-001",
+            "policyCommitment": "22".repeat(32),
+            "modelCommitment": "33".repeat(32),
+            "redactionCommitment": "44".repeat(32),
+            "evidenceDigest": "55".repeat(32),
+            "signerId": "ed-signer",
+            "keyId": "ed-key-1",
+            "keyVersion": "v1",
+            "authorizationRef": "auth-ed-1",
+            "issuedAt": "2026-12-02T19:00:00Z"
+        });
+        let canonical = jcs::canonicalize(&claims).expect("canonical");
+        let mut payload = b"seraph:v1:evidence\0".to_vec();
+        payload.extend_from_slice(canonical.as_bytes());
+        let sig = ed_sk.sign(&payload);
+        let sig_b64 = BASE64_STD.encode(sig.to_bytes());
+        let leaf_hex = sha256::to_hex(&merkle::hash_leaf(canonical.as_bytes()));
+        let cp = json!({
+            "networkId": "preprod",
+            "trustProfile": "finalized-network",
+            "contractAddress": "ab".repeat(32),
+            "batchSequence": 1,
+            "merkleRoot": leaf_hex,
+            "anchoredAt": "2026-12-02T19:05:00Z",
+            "finalizedAt": "2026-12-02T19:05:18Z",
+            "blockHeight": 12,
+            "txId": "cd".repeat(32),
+            "verifierKeyHash": "ff".repeat(32)
+        });
+        let pkt = json!({
+            "schemaVersion": "seraph.audit-packet/v1",
+            "batchId": "batch_ed_1",
+            "batchStatus": "finalized",
+            "attestationId": "att_ed_1",
+            "claims": claims,
+            "signatureAlgorithm": "Ed25519",
+            "signatureEncoding": "raw-64",
+            "signatureBase64": sig_b64,
+            "merkleProof": {
+                "schemaVersion": "seraph.merkle-proof/v1",
+                "leafHash": leaf_hex,
+                "leafIndex": 0,
+                "treeSize": 1,
+                "root": leaf_hex,
+                "steps": []
+            },
+            "anchor": cp
+        });
+        let wrapped_reg = json!({
+            "signers": [{
+                "keyId": "ed-key-1",
+                "keyVersion": "v1",
+                "algorithm": "Ed25519",
+                "publicKeyPem": ed_pem,
+                "validFrom": "2026-01-01T00:00:00Z"
+            }]
+        });
+        (pkt, wrapped_reg, cp)
+    }
+
+    #[test]
+    fn verifies_ed25519_packet_files_and_rejects_duplicate_cli_flags() {
+        let (pkt, wrapped_reg, cp) = build_ed25519_fixture_json();
+        let dir = std::env::temp_dir().join(format!("seraph-rust-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pkt_path = dir.join("packet.json");
+        let reg_path = dir.join("registry.json");
+        let cp_path = dir.join("checkpoint.json");
+        std::fs::write(&pkt_path, serde_json::to_string(&pkt).expect("ser pkt")).expect("write");
+        std::fs::write(
+            &reg_path,
+            serde_json::to_string(&wrapped_reg).expect("ser reg"),
+        )
+        .expect("write");
+        std::fs::write(
+            &cp_path,
+            serde_json::to_string(&json!({ "anchor": cp })).expect("ser cp"),
+        )
+        .expect("write");
+
+        let ok = run(&[
+            "verify".to_string(),
+            "--packet".to_string(),
+            pkt_path.display().to_string(),
+            "--key-registry".to_string(),
+            reg_path.display().to_string(),
+            "--checkpoint".to_string(),
+            cp_path.display().to_string(),
+        ]);
+        assert!(matches!(ok, CliOutcome::Success(ref m) if m == "VERIFIED"));
+
+        let dup = run(&[
+            "verify".to_string(),
+            "--packet".to_string(),
+            pkt_path.display().to_string(),
+            "--packet".to_string(),
+            pkt_path.display().to_string(),
+            "--key-registry".to_string(),
+            reg_path.display().to_string(),
+            "--checkpoint".to_string(),
+            cp_path.display().to_string(),
+        ]);
+        assert!(matches!(dup, CliOutcome::UsageError(_)));
+
+        let missing_val = run(&[
+            "verify".to_string(),
+            "--packet".to_string(),
+            "--allow-local-dev-trust".to_string(),
+            "--key-registry".to_string(),
+            reg_path.display().to_string(),
+            "--checkpoint".to_string(),
+            cp_path.display().to_string(),
+        ]);
+        assert!(matches!(missing_val, CliOutcome::UsageError(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,6 +14,7 @@ import {
   evidenceSigningPayload,
   hashMerkleLeaf,
   hashMerkleNode,
+  parseStrictIsoUtc,
   verifyAuditPacket,
   verifyInclusionProof,
   verifySignedEvidencePacket,
@@ -96,6 +97,15 @@ export interface BlindedClaimsResult {
   };
 }
 
+const HEX_64_RE = /^[0-9a-f]{64}$/;
+
+function assertNonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value;
+}
+
 function randomSaltHex(): string {
   return randomBytes(32).toString("hex");
 }
@@ -117,12 +127,44 @@ export function hashEvidencePayload(payload: unknown): string {
 export function createBlindedEvidenceClaims(
   input: BlindedClaimsInput,
 ): BlindedClaimsResult {
+  assertNonEmptyString(input.tenantId, "tenantId");
+  assertNonEmptyString(input.runId, "runId");
+  assertNonEmptyString(input.policyVersion, "policyVersion");
+  assertNonEmptyString(input.modelId, "modelId");
+  if (typeof input.piiRedacted !== "boolean") {
+    throw new Error("piiRedacted must be a boolean");
+  }
+  if (
+    typeof input.evidenceDigest !== "string" ||
+    !HEX_64_RE.test(input.evidenceDigest)
+  ) {
+    throw new Error("evidenceDigest must be 64 lowercase hex characters");
+  }
+  assertNonEmptyString(input.signerId, "signerId");
+  assertNonEmptyString(input.keyId, "keyId");
+  assertNonEmptyString(input.keyVersion, "keyVersion");
+  assertNonEmptyString(input.authorizationRef, "authorizationRef");
+  if (input.humanApprovalRef !== undefined) {
+    assertNonEmptyString(input.humanApprovalRef, "humanApprovalRef");
+  }
+  const issuedAt = input.issuedAt ?? new Date().toISOString();
+  if (
+    typeof issuedAt !== "string" ||
+    !Number.isFinite(parseStrictIsoUtc(issuedAt))
+  ) {
+    throw new Error("issuedAt must be a valid UTC ISO-8601 timestamp");
+  }
   const salts = {
     tenant: input.salts?.tenant ?? randomSaltHex(),
     policy: input.salts?.policy ?? randomSaltHex(),
     model: input.salts?.model ?? randomSaltHex(),
     redaction: input.salts?.redaction ?? randomSaltHex(),
   };
+  if (new Set(Object.values(salts)).size !== 4) {
+    throw new Error(
+      "Blinding salts for tenant, policy, model, and redaction must be distinct",
+    );
+  }
   const base: EvidenceClaims = {
     tenantCommitment: commitBlindedField(
       "tenantId",
@@ -146,7 +188,7 @@ export function createBlindedEvidenceClaims(
     keyId: input.keyId,
     keyVersion: input.keyVersion,
     authorizationRef: input.authorizationRef,
-    issuedAt: input.issuedAt ?? new Date().toISOString(),
+    issuedAt,
   };
   const claims =
     input.humanApprovalRef !== undefined
@@ -179,6 +221,8 @@ export function createLocalDevP256Signer(options: {
       "createLocalDevP256Signer requires explicit allowLocalDevSigner=true",
     );
   }
+  assertNonEmptyString(options.keyId, "keyId");
+  assertNonEmptyString(options.keyVersion, "keyVersion");
   let privateKey: KeyObject;
   let publicKeyPem: string;
   if (options.privateKeyPem) {
@@ -206,6 +250,14 @@ export function createLocalDevP256Signer(options: {
     keyVersion: options.keyVersion,
     publicKeyPem,
     signClaims(claims: EvidenceClaims): SignedClaimsEnvelope {
+      if (
+        claims.keyId !== options.keyId ||
+        claims.keyVersion !== options.keyVersion
+      ) {
+        throw new Error(
+          `Claims keyId/keyVersion (${claims.keyId}/${claims.keyVersion}) do not match signer (${options.keyId}/${options.keyVersion})`,
+        );
+      }
       const der = cryptoSign(
         "sha256",
         evidenceSigningPayload(claims),
@@ -263,16 +315,23 @@ export interface SeraphClientOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+function formatErrorDetail(status: number, body: unknown): string {
+  if (typeof body === "object" && body !== null && "error" in body) {
+    const errVal = (body as { error: unknown }).error;
+    return typeof errVal === "string" ? errVal : JSON.stringify(errVal);
+  }
+  if (typeof body === "string" && body.trim()) {
+    return body.trim().slice(0, 200);
+  }
+  return `HTTP ${status}`;
+}
+
 export class SeraphHttpError extends Error {
   readonly status: number;
   readonly body: unknown;
 
   constructor(status: number, body: unknown) {
-    const detail =
-      typeof body === "object" && body !== null && "error" in body
-        ? String((body as { error: unknown }).error)
-        : `HTTP ${status}`;
-    super(`Seraph API error (${status}): ${detail}`);
+    super(`Seraph API error (${status}): ${formatErrorDetail(status, body)}`);
     this.name = "SeraphHttpError";
     this.status = status;
     this.body = body;
@@ -285,7 +344,31 @@ export class SeraphClient {
   readonly #fetch: typeof fetch;
 
   constructor(options: SeraphClientOptions) {
-    this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
+    let parsed: URL;
+    try {
+      parsed = new URL(options.baseUrl);
+    } catch {
+      throw new Error("SeraphClient baseUrl must be a valid http(s) URL");
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new Error(
+        "SeraphClient baseUrl must use http(s) without query string or fragment",
+      );
+    }
+    if (
+      typeof options.apiKey !== "string" ||
+      !options.apiKey.trim() ||
+      /[\r\n]/.test(options.apiKey)
+    ) {
+      throw new Error(
+        "SeraphClient apiKey must be a non-empty single-line string",
+      );
+    }
+    this.#baseUrl = parsed.toString().replace(/\/+$/, "");
     this.#apiKey = options.apiKey;
     this.#fetch = options.fetchImpl ?? fetch;
   }
@@ -299,8 +382,9 @@ export class SeraphClient {
     },
   ): Promise<T> {
     const headers: Record<string, string> = {
-      authorization: `Bearer ${this.#apiKey}`,
+      accept: "application/json",
       ...(options?.headers ?? {}),
+      authorization: `Bearer ${this.#apiKey}`,
     };
     const init: RequestInit = { method, headers };
     if (options?.body !== undefined) {
@@ -308,11 +392,27 @@ export class SeraphClient {
       init.body = JSON.stringify(options.body);
     }
     const res = await this.#fetch(`${this.#baseUrl}${pathName}`, init);
-    const data = (await res.json()) as unknown;
-    if (!res.ok) {
-      throw new SeraphHttpError(res.status, data);
+    const rawText = await res.text();
+    let parsed: unknown;
+    let isJson = false;
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText) as unknown;
+        isJson = true;
+      } catch {
+        parsed = rawText;
+      }
     }
-    return data as T;
+    if (!res.ok) {
+      throw new SeraphHttpError(res.status, parsed ?? rawText);
+    }
+    if (!isJson) {
+      throw new SeraphHttpError(
+        res.status,
+        rawText || "Empty non-JSON response from Seraph API",
+      );
+    }
+    return parsed as T;
   }
 
   createApiKey(input: {
@@ -327,6 +427,7 @@ export class SeraphClient {
   }
 
   revokeApiKey(apiKeyId: string): Promise<ApiKeyView> {
+    assertNonEmptyString(apiKeyId, "apiKeyId");
     return this.#request("DELETE", `/v1/keys/${encodeURIComponent(apiKeyId)}`);
   }
 
@@ -359,10 +460,12 @@ export class SeraphClient {
   }
 
   getBatch(batchId: string): Promise<BatchResponse> {
+    assertNonEmptyString(batchId, "batchId");
     return this.#request("GET", `/v1/batches/${encodeURIComponent(batchId)}`);
   }
 
   anchorBatch(batchId: string): Promise<BatchResponse> {
+    assertNonEmptyString(batchId, "batchId");
     return this.#request(
       "POST",
       `/v1/batches/${encodeURIComponent(batchId)}/anchor`,

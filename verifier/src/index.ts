@@ -14,6 +14,8 @@ export {
   expectedStepPositions,
   hashMerkleLeaf,
   hashMerkleNode,
+  isValidAsn1DerEcdsaSignature,
+  parseStrictIsoUtc,
   verifyAuditPacket,
   verifyInclusionProof,
   verifySignedEvidencePacket,
