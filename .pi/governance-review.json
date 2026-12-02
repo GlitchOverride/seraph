@@ -1,0 +1,10 @@
+{
+  "admissions": {
+    "cli/src/bin/seraph.rs": {
+      "issue": "https://github.com/GlitchOverride/seraph/issues/3",
+      "purpose": "Thin 3-line Rust binary entrypoint exposing the `seraph` CLI command (`seraph verify`, `seraph hash-leaf`, `seraph verify-merkle`) delegating directly to `seraph_cli::run_cli()` without creating a parallel CLI.",
+      "caller": "cargo build --manifest-path cli/Cargo.toml --locked --bin seraph / cargo test --manifest-path cli/Cargo.toml --locked (PR CI rust-cli-checks job)",
+      "reuseCheck": "Delegates 100% of logic to existing `cli/src/lib.rs` shared with `seraph-cli` (`cli/src/main.rs`) so Cargo builds both binary names with zero duplicated code and zero target-collision warnings."
+    }
+  }
+}
