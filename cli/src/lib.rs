@@ -547,4 +547,59 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn enforces_rfc8785_appendix_b_raw_json_and_checkpoint_safe_int_bounds() {
+        // RFC 8785 Appendix B finite boundary vectors parsed from raw JSON (float_roundtrip).
+        let vectors: &[(&str, &str)] = &[
+            ("0.0", "0"),
+            ("-0.0", "0"),
+            ("5e-324", "5e-324"),
+            ("2.225073858507201e-308", "2.225073858507201e-308"),
+            ("2.2250738585072014e-308", "2.2250738585072014e-308"),
+            ("0.00000099999999999999995", "0.000001"),
+            ("9.999999999999997e-7", "9.999999999999997e-7"),
+            ("0.000001", "0.000001"),
+            ("0.002", "0.002"),
+            ("0.000000000000000000000000001", "1e-27"),
+            ("1.0", "1"),
+            ("4.50", "4.5"),
+            ("333333333.33333329", "333333333.3333333"),
+            ("9007199254740991", "9007199254740991"),
+            ("9007199254740992", "9007199254740992"),
+            ("999999999999999900000", "999999999999999900000"),
+            ("9.999999999999996e+22", "9.999999999999996e+22"),
+            ("9.999999999999997e+22", "9.999999999999997e+22"),
+            ("1.0000000000000001e+23", "1.0000000000000001e+23"),
+            ("1e+30", "1e+30"),
+            ("1.7976931348623157e+308", "1.7976931348623157e+308"),
+        ];
+        for (raw_num, expected) in vectors {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&format!("{{\"x\":{raw_num}}}")).expect("parse raw json");
+            assert_eq!(
+                jcs::canonicalize(&parsed).expect("jcs"),
+                format!("{{\"x\":{expected}}}"),
+                "mismatch for raw JSON vector {raw_num}"
+            );
+        }
+
+        // Checkpoint safe-integer boundary parity with TypeScript (2^53 - 1 vs 2^53).
+        let (mut packet, registry, mut checkpoint) = build_signed_p256_fixture();
+        packet.anchor.block_height = 9_007_199_254_740_991;
+        checkpoint.block_height = 9_007_199_254_740_991;
+        packet.anchor.batch_sequence = 9_007_199_254_740_991;
+        checkpoint.batch_sequence = 9_007_199_254_740_991;
+        assert!(verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, true).ok);
+
+        packet.anchor.block_height = 9_007_199_254_740_992;
+        checkpoint.block_height = 9_007_199_254_740_992;
+        assert!(!verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, true).ok);
+
+        packet.anchor.block_height = 15;
+        checkpoint.block_height = 15;
+        packet.anchor.batch_sequence = 9_007_199_254_740_992;
+        checkpoint.batch_sequence = 9_007_199_254_740_992;
+        assert!(!verify_packet::verify_audit_packet(&packet, &registry, &checkpoint, true).ok);
+    }
 }

@@ -697,9 +697,11 @@ function validateTrustedCheckpoint(
       );
     }
   } else if (trusted.trustProfile !== "finalized-network") {
-    reasons.push(
-      `unsupported trustedCheckpoint.trustProfile: ${String(trusted.trustProfile)}`,
-    );
+    const profileDesc =
+      typeof trusted.trustProfile === "string"
+        ? `"${trusted.trustProfile}"`
+        : "non-string value";
+    reasons.push(`unsupported trustedCheckpoint.trustProfile: ${profileDesc}`);
   }
   if (typeof trusted.networkId !== "string" || !trusted.networkId.trim()) {
     reasons.push("trustedCheckpoint.networkId must be a non-empty string");

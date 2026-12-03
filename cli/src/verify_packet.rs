@@ -18,6 +18,9 @@ use crate::{jcs, merkle, sha256};
 
 const EVIDENCE_DOMAIN: &[u8] = b"seraph:v1:evidence\0";
 const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum IEEE-754 binary64 safe integer (`2^53 - 1`), matching TypeScript's
+/// `Number.MAX_SAFE_INTEGER` for lossless JSON checkpoint interoperability.
+const MAX_SAFE_JSON_INT: u64 = 9_007_199_254_740_991;
 
 /// Rejects explicit JSON `null` on optional string fields so omitted fields
 /// deserialize as `None` while `"field": null` fails closed (matching TS).
@@ -325,8 +328,12 @@ fn validate_trusted_checkpoint(
     if trusted.tx_id.trim().is_empty() {
         reasons.push("trustedCheckpoint.txId must be non-empty".to_string());
     }
-    if trusted.batch_sequence < 1 {
-        reasons.push("trustedCheckpoint.batchSequence must be >= 1".to_string());
+    if trusted.batch_sequence < 1 || trusted.batch_sequence > MAX_SAFE_JSON_INT {
+        reasons
+            .push("trustedCheckpoint.batchSequence must be in [1, 9007199254740991]".to_string());
+    }
+    if trusted.block_height > MAX_SAFE_JSON_INT {
+        reasons.push("trustedCheckpoint.blockHeight must be in [0, 9007199254740991]".to_string());
     }
     if sha256::from_hex(&trusted.merkle_root).is_err() {
         reasons.push("trustedCheckpoint.merkleRoot must be 64 lowercase hex chars".to_string());
@@ -473,6 +480,13 @@ fn verify_merkle_proof_against_trusted(
             return;
         };
         parsed_steps.push(merkle::ProofStep { side, hash });
+    }
+    if packet.merkle_proof.tree_size == 0
+        || packet.merkle_proof.tree_size > MAX_SAFE_JSON_INT
+        || packet.merkle_proof.leaf_index > MAX_SAFE_JSON_INT
+    {
+        reasons.push("merkleProof index/size must be safe JSON integers".to_string());
+        return;
     }
     if !merkle::verify_inclusion(
         expected_leaf,
