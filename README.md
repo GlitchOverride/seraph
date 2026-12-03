@@ -1,6 +1,6 @@
 # `seraph` (PUBLIC)
 
-Public CLI, TypeScript SDK roadmap, public MCP tool schemas, offline verifier, and public documentation for **Seraph** (by Seraph Labs) — an AI compliance-evidence and audit-trail platform targeting Midnight (Ledger 9).
+Public CLI, TypeScript SDK, public MCP tool schemas, offline verifier, and public documentation for **Seraph** (by Seraph Labs) — an AI compliance-evidence and audit-trail platform targeting Midnight (Ledger 9).
 
 > **Bootstrap Status:** This repository establishes public specifications, offline verification primitives, MCP schemas, and clean TypeScript + Rust tooling. No contracts are deployed, no live endpoints are published, and no packages are published to npm, crates.io, or the MCP Registry.
 
@@ -15,11 +15,11 @@ See [`docs/README.md`](docs/README.md) for the full public verification specific
 
 ## Repository Layout & Roadmap
 
-- [`cli/`](cli/Cargo.toml) — Rust offline verifier CLI (`seraph-cli`, pure-std deterministic SHA-256 + domain-separated Merkle inclusion proof verification scaffold).
-- [`verifier/`](verifier/package.json) — TypeScript offline verification library (JCS canonicalization, blinded commitments, Merkle inclusion proofs, `ES256`/`Ed25519` signature & key-lifecycle verification, and incoming public-artifact manifest boundary checks).
+- [`cli/`](cli/Cargo.toml) — Rust offline verifier CLI (`seraph` / `seraph-cli`): supports `seraph verify --packet <file> --key-registry <file> --checkpoint <file> [--allow-local-dev-trust]` (RFC 8785 JCS, P-256 ASN.1 DER & Ed25519 via RustCrypto, key lifecycle, Merkle inclusion, and independent checkpoint binding) plus `hash-leaf` and `verify-merkle`.
+- [`verifier/`](verifier/package.json) — TypeScript offline verification library (`@seraph/verifier`: JCS canonicalization, blinded commitments, Merkle inclusion proofs, `ES256`/`Ed25519` signature & key-lifecycle verification, `verifyAuditPacket` with independent trust inputs, and incoming public-artifact manifest boundary checks).
+- [`sdk/typescript/`](sdk/typescript/package.json) — Unpublished TypeScript client SDK (`@seraph-labs/sdk`): blinded claims builder, explicit local-development P-256 signing helper, HTTP client for `/v1/attest`, `/v1/batches/:id`, `/v1/verify`, and `/v1/keys`, and offline `verifyAuditPacket` re-exported from `@seraph/verifier`.
 - [`mcp/`](mcp/tools.schema.json) — Public MCP tool JSON schemas (`attest_agent_run`, `verify_proof`, `export_packet`) and unpublished official MCP Registry `server.template.json`.
 - [`docs/README.md`](docs/README.md) — Canonical public verification and protocol specification.
-- `sdk/typescript/` _(roadmap — added when SDK implementation starts)_ — Planned TypeScript client SDK for `/v1/attest`, `/v1/batches`, `/v1/verify`, and `/v1/keys`.
 
 ## Development & Verification
 

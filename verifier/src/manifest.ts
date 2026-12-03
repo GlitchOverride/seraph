@@ -291,7 +291,9 @@ function validateEntryFile(
   errors: string[],
 ): void {
   if (!ALLOWED_KINDS.has(entry.kind)) {
-    errors.push(`Disallowed artifact kind: ${String(entry.kind)}`);
+    const kindDesc =
+      typeof entry.kind === "string" ? `"${entry.kind}"` : "non-string value";
+    errors.push(`Disallowed artifact kind: ${kindDesc}`);
     return;
   }
   if (!HEX_64_RE.test(entry.sha256)) {
@@ -339,7 +341,11 @@ export function verifyImportedPublicManifest(
 ): { readonly ok: boolean; readonly errors: readonly string[] } {
   const errors: string[] = [];
   if (manifest.schemaVersion !== "seraph.public-export/v1") {
-    errors.push(`Unsupported schemaVersion: ${String(manifest.schemaVersion)}`);
+    const schemaDesc =
+      typeof manifest.schemaVersion === "string"
+        ? `"${manifest.schemaVersion}"`
+        : "non-string value";
+    errors.push(`Unsupported schemaVersion: ${schemaDesc}`);
   }
   if (!RELEASE_ID_RE.test(manifest.releaseId)) {
     errors.push(`Invalid releaseId: ${manifest.releaseId}`);

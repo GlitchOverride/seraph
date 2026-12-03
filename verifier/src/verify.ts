@@ -42,6 +42,8 @@ export interface EvidenceClaims {
   readonly humanApprovalRef?: string;
 }
 
+export type TrustProfile = "local-undeployed-dev" | "finalized-network";
+
 export interface KeyRegistryEntry {
   readonly keyId: string;
   readonly keyVersion: string;
@@ -51,6 +53,39 @@ export interface KeyRegistryEntry {
   readonly revokedAt?: string;
   readonly revocationReason?: "superseded" | "compromised";
   readonly compromiseEffectiveAt?: string;
+  readonly protectionLevel?: string;
+}
+
+export interface TrustedCheckpoint {
+  readonly networkId: string;
+  readonly trustProfile: TrustProfile;
+  readonly contractAddress: string;
+  readonly batchSequence: number;
+  readonly merkleRoot: string;
+  readonly anchoredAt: string;
+  readonly finalizedAt: string;
+  readonly blockHeight: number;
+  readonly txId: string;
+  readonly verifierKeyHash: string;
+}
+
+export interface AuditPacket {
+  readonly schemaVersion: "seraph.audit-packet/v1";
+  readonly batchId: string;
+  readonly batchStatus: "finalized";
+  readonly attestationId: string;
+  readonly claims: EvidenceClaims;
+  readonly signatureAlgorithm: SignatureAlgorithm;
+  readonly signatureEncoding: "asn1-der" | "raw-64";
+  readonly signatureBase64: string;
+  readonly merkleProof: MerkleInclusionProof;
+  readonly anchor: TrustedCheckpoint;
+}
+
+export interface VerificationTrustInputs {
+  readonly keyRegistry: readonly KeyRegistryEntry[];
+  readonly trustedCheckpoint: TrustedCheckpoint;
+  readonly allowLocalDevTrust?: boolean;
 }
 
 export interface SignedEvidencePacket {
@@ -74,7 +109,13 @@ const BASE64_RE =
 const ISO_UTC_RE =
   /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?Z$/;
 
-function parseStrictIsoUtc(value: string): number {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function parseStrictIsoUtc(value: string): number {
   const match = ISO_UTC_RE.exec(value);
   if (!match?.[1]) return NaN;
   const parsed = Date.parse(value);
@@ -82,6 +123,35 @@ function parseStrictIsoUtc(value: string): number {
   return new Date(parsed).toISOString().slice(0, 10) === match[1]
     ? parsed
     : NaN;
+}
+
+export function isValidAsn1DerEcdsaSignature(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 8 || bytes.byteLength > 72 || bytes[0] !== 0x30) {
+    return false;
+  }
+  const seqLen = bytes[1];
+  if (seqLen === undefined || seqLen + 2 !== bytes.byteLength) return false;
+  let offset = 2;
+  for (let i = 0; i < 2; i++) {
+    if (bytes[offset] !== 0x02) return false;
+    const intLen = bytes[offset + 1];
+    if (
+      intLen === undefined ||
+      intLen === 0 ||
+      intLen > 33 ||
+      offset + 2 + intLen > bytes.byteLength
+    ) {
+      return false;
+    }
+    const first = bytes[offset + 2];
+    const second = bytes[offset + 3];
+    if (first === undefined || (first & 0x80) !== 0) return false;
+    if (first === 0x00 && (intLen === 1 || ((second ?? 0) & 0x80) === 0)) {
+      return false;
+    }
+    offset += 2 + intLen;
+  }
+  return offset === bytes.byteLength;
 }
 
 function assertHex32(value: string, label: string): void {
@@ -173,6 +243,23 @@ export function hashMerkleLeaf(canonicalLeafPayload: string): string {
   return domainHashHex("seraph:v1:merkle-leaf", canonicalLeafPayload);
 }
 
+export function commitBlindedField(
+  fieldName: string,
+  value: unknown,
+  saltHex: string,
+): string {
+  if (!fieldName.trim()) {
+    throw new Error("fieldName must be a non-empty string");
+  }
+  assertHex32(saltHex, "saltHex");
+  const canonical = canonicalizeJson({
+    field: fieldName,
+    salt: saltHex,
+    value,
+  });
+  return domainHashHex("seraph:v1:field-commit", canonical);
+}
+
 export function hashMerkleNode(leftHex: string, rightHex: string): string {
   assertHex32(leftHex, "leftHex");
   assertHex32(rightHex, "rightHex");
@@ -206,19 +293,26 @@ export function expectedStepPositions(
 }
 
 export function verifyInclusionProof(proof: MerkleInclusionProof): boolean {
+  if (!isPlainRecord(proof)) return false;
   if (proof.schemaVersion !== "seraph.merkle-proof/v1") return false;
-  if (!HEX_64_RE.test(proof.leafHash) || !HEX_64_RE.test(proof.root)) {
+  if (
+    typeof proof.leafHash !== "string" ||
+    typeof proof.root !== "string" ||
+    !HEX_64_RE.test(proof.leafHash) ||
+    !HEX_64_RE.test(proof.root)
+  ) {
     return false;
   }
   if (
-    !Number.isInteger(proof.treeSize) ||
+    !Number.isSafeInteger(proof.treeSize) ||
     proof.treeSize <= 0 ||
-    !Number.isInteger(proof.leafIndex) ||
+    !Number.isSafeInteger(proof.leafIndex) ||
     proof.leafIndex < 0 ||
     proof.leafIndex >= proof.treeSize
   ) {
     return false;
   }
+  if (!Array.isArray(proof.steps)) return false;
   const expected = expectedStepPositions(proof.leafIndex, proof.treeSize);
   if (proof.steps.length !== expected.length) return false;
 
@@ -226,7 +320,12 @@ export function verifyInclusionProof(proof: MerkleInclusionProof): boolean {
   for (let i = 0; i < proof.steps.length; i++) {
     const step = proof.steps[i];
     const expectedPos = expected[i];
-    if (!step || step.position !== expectedPos || !HEX_64_RE.test(step.hash)) {
+    if (
+      !isPlainRecord(step) ||
+      step.position !== expectedPos ||
+      typeof step.hash !== "string" ||
+      !HEX_64_RE.test(step.hash)
+    ) {
       return false;
     }
     computed =
@@ -237,12 +336,46 @@ export function verifyInclusionProof(proof: MerkleInclusionProof): boolean {
   return computed === proof.root;
 }
 
+function checkCompromisedKeyLifecycle(
+  entry: KeyRegistryEntry,
+  anchorMs: number,
+  reasons: string[],
+): void {
+  const compMs =
+    typeof entry.compromiseEffectiveAt === "string"
+      ? parseStrictIsoUtc(entry.compromiseEffectiveAt)
+      : NaN;
+  const revMs =
+    typeof entry.revokedAt === "string"
+      ? parseStrictIsoUtc(entry.revokedAt)
+      : NaN;
+  if (entry.compromiseEffectiveAt !== undefined && !Number.isFinite(compMs)) {
+    reasons.push("invalid compromiseEffectiveAt timestamp");
+    return;
+  }
+  if (entry.revokedAt !== undefined && !Number.isFinite(revMs)) {
+    reasons.push("invalid revokedAt timestamp");
+    return;
+  }
+  const candidates = [compMs, revMs].filter((ms) => Number.isFinite(ms));
+  if (candidates.length === 0) {
+    reasons.push("invalid compromiseEffectiveAt/revokedAt timestamp");
+    return;
+  }
+  if (anchorMs >= Math.min(...candidates)) {
+    reasons.push("signing key was compromised at or before anchor timestamp");
+  }
+}
+
 function checkKeyLifecycle(
   entry: KeyRegistryEntry,
   anchorMs: number,
   reasons: string[],
 ): void {
-  const validFromMs = parseStrictIsoUtc(entry.validFrom);
+  const validFromMs =
+    typeof entry.validFrom === "string"
+      ? parseStrictIsoUtc(entry.validFrom)
+      : NaN;
   if (!Number.isFinite(validFromMs) || anchorMs < validFromMs) {
     reasons.push("signing key was not yet valid at anchor timestamp");
   }
@@ -252,28 +385,26 @@ function checkKeyLifecycle(
     entry.compromiseEffectiveAt !== undefined;
   if (!hasRevocationField) return;
 
-  if (
-    entry.revocationReason !== "superseded" &&
-    entry.revocationReason !== "compromised"
-  ) {
+  if (entry.revocationReason === "compromised") {
+    checkCompromisedKeyLifecycle(entry, anchorMs, reasons);
+    return;
+  }
+  if (entry.revocationReason !== "superseded") {
     reasons.push(
       "key revocation record missing explicit valid revocationReason",
     );
     return;
   }
-  if (entry.revocationReason === "compromised") {
-    const effectiveRaw = entry.compromiseEffectiveAt ?? entry.revokedAt;
-    const effectiveMs = effectiveRaw ? parseStrictIsoUtc(effectiveRaw) : NaN;
-    if (!Number.isFinite(effectiveMs)) {
-      reasons.push("invalid compromiseEffectiveAt/revokedAt timestamp");
-      return;
-    }
-    if (anchorMs >= effectiveMs) {
-      reasons.push("signing key was compromised at or before anchor timestamp");
-    }
+  if (entry.compromiseEffectiveAt !== undefined) {
+    reasons.push(
+      "superseded key record must not specify compromiseEffectiveAt",
+    );
     return;
   }
-  const revokedMs = entry.revokedAt ? parseStrictIsoUtc(entry.revokedAt) : NaN;
+  const revokedMs =
+    typeof entry.revokedAt === "string"
+      ? parseStrictIsoUtc(entry.revokedAt)
+      : NaN;
   if (!Number.isFinite(revokedMs)) {
     reasons.push("invalid revokedAt timestamp for superseded key");
     return;
@@ -293,7 +424,10 @@ function matchesAlgorithmKeyType(
       publicKey.asymmetricKeyDetails?.namedCurve === "prime256v1"
     );
   }
-  return publicKey.asymmetricKeyType === "ed25519";
+  if (algorithm === "Ed25519") {
+    return publicKey.asymmetricKeyType === "ed25519";
+  }
+  return false;
 }
 
 function verifyCryptographicSignature(
@@ -301,17 +435,41 @@ function verifyCryptographicSignature(
   entry: KeyRegistryEntry,
   canonicalClaims: string,
 ): boolean {
+  if (entry.algorithm !== "ES256" && entry.algorithm !== "Ed25519") {
+    return false;
+  }
+  if (packet.signatureAlgorithm !== entry.algorithm) return false;
   const expectedEncoding = entry.algorithm === "ES256" ? "asn1-der" : "raw-64";
   if (packet.signatureEncoding !== expectedEncoding) return false;
-  if (!packet.signatureBase64 || !BASE64_RE.test(packet.signatureBase64)) {
+  if (
+    typeof packet.signatureBase64 !== "string" ||
+    !packet.signatureBase64 ||
+    !BASE64_RE.test(packet.signatureBase64)
+  ) {
     return false;
   }
   const sigBytes = Buffer.from(packet.signatureBase64, "base64");
+  if (sigBytes.toString("base64") !== packet.signatureBase64) {
+    return false;
+  }
   if (entry.algorithm === "Ed25519" && sigBytes.byteLength !== 64) {
     return false;
   }
+  if (entry.algorithm === "ES256" && !isValidAsn1DerEcdsaSignature(sigBytes)) {
+    return false;
+  }
+  if (
+    typeof entry.publicKeyPem !== "string" ||
+    !entry.publicKeyPem.trim().startsWith("-----BEGIN PUBLIC KEY-----")
+  ) {
+    return false;
+  }
   try {
-    const publicKey = createPublicKey(entry.publicKeyPem);
+    const publicKey = createPublicKey({
+      key: entry.publicKeyPem,
+      format: "pem",
+      type: "spki",
+    });
     if (!matchesAlgorithmKeyType(entry.algorithm, publicKey)) {
       return false;
     }
@@ -327,67 +485,372 @@ function verifyCryptographicSignature(
   }
 }
 
-export function verifySignedEvidencePacket(
-  packet: SignedEvidencePacket,
-  keyRegistry: readonly KeyRegistryEntry[],
-): VerificationResult {
-  const reasons: string[] = [];
-  const anchorMs = parseStrictIsoUtc(packet.anchorFinalizedAt);
-  if (!Number.isFinite(anchorMs)) {
-    reasons.push("invalid anchorFinalizedAt UTC ISO-8601 timestamp");
+const REQUIRED_HEX_CLAIM_FIELDS = [
+  "tenantCommitment",
+  "policyCommitment",
+  "modelCommitment",
+  "redactionCommitment",
+  "evidenceDigest",
+] as const;
+
+const REQUIRED_TEXT_CLAIM_FIELDS = [
+  "runId",
+  "signerId",
+  "keyId",
+  "keyVersion",
+  "authorizationRef",
+] as const;
+
+function validateEvidenceClaimsFields(
+  claims: unknown,
+  reasons: string[],
+): boolean {
+  if (!isPlainRecord(claims)) {
+    reasons.push("claims must be a JSON object");
+    return false;
   }
-  if (!Number.isFinite(parseStrictIsoUtc(packet.claims.issuedAt))) {
+  for (const field of REQUIRED_HEX_CLAIM_FIELDS) {
+    const val = claims[field];
+    if (typeof val !== "string" || !HEX_64_RE.test(val)) {
+      reasons.push(`claims.${field} must be 64 lowercase hex characters`);
+    }
+  }
+  for (const field of REQUIRED_TEXT_CLAIM_FIELDS) {
+    const val = claims[field];
+    if (typeof val !== "string" || !val.trim()) {
+      reasons.push(`claims.${field} must be a non-empty string`);
+    }
+  }
+  if (
+    claims["humanApprovalRef"] !== undefined &&
+    (typeof claims["humanApprovalRef"] !== "string" ||
+      !claims["humanApprovalRef"].trim())
+  ) {
+    reasons.push("claims.humanApprovalRef must be a non-empty string");
+  }
+  const issuedAt = claims["issuedAt"];
+  if (
+    typeof issuedAt !== "string" ||
+    !Number.isFinite(parseStrictIsoUtc(issuedAt))
+  ) {
     reasons.push("invalid claims.issuedAt UTC ISO-8601 timestamp");
   }
+  return true;
+}
 
-  let canonicalClaims: string | null = null;
-  try {
-    canonicalClaims = canonicalizeJson(packet.claims);
-  } catch (error) {
-    reasons.push(
-      `claims canonicalization failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-
+function checkRegistryAndSignature(params: {
+  readonly packet: SignedEvidencePacket;
+  readonly keyRegistry: readonly KeyRegistryEntry[];
+  readonly canonicalClaims: string | null;
+  readonly anchorMs: number;
+  readonly allowLocalDevTrust?: boolean;
+  readonly trustProfile?: TrustProfile;
+  readonly reasons: string[];
+}): void {
+  const {
+    packet,
+    keyRegistry,
+    canonicalClaims,
+    anchorMs,
+    allowLocalDevTrust,
+    trustProfile,
+    reasons,
+  } = params;
+  const keyId = isPlainRecord(packet.claims)
+    ? packet.claims["keyId"]
+    : undefined;
+  const keyVersion = isPlainRecord(packet.claims)
+    ? packet.claims["keyVersion"]
+    : undefined;
   const matchingKeys = keyRegistry.filter(
     (item) =>
-      item.keyId === packet.claims.keyId &&
-      item.keyVersion === packet.claims.keyVersion,
+      isPlainRecord(item) &&
+      typeof keyId === "string" &&
+      typeof keyVersion === "string" &&
+      item.keyId === keyId &&
+      item.keyVersion === keyVersion,
   );
   if (matchingKeys.length === 0) {
     reasons.push("matching keyId/keyVersion not found in trusted key registry");
-  } else if (matchingKeys.length > 1) {
-    reasons.push("duplicate keyId/keyVersion entries in trusted key registry");
-  } else {
-    const keyEntry = matchingKeys[0]!;
-    if (keyEntry.algorithm !== packet.signatureAlgorithm) {
-      reasons.push("signatureAlgorithm does not match key registry algorithm");
-    }
-    if (Number.isFinite(anchorMs)) {
-      checkKeyLifecycle(keyEntry, anchorMs, reasons);
-    }
-    if (
-      canonicalClaims === null ||
-      !verifyCryptographicSignature(packet, keyEntry, canonicalClaims)
-    ) {
-      reasons.push("cryptographic signature verification failed");
-    }
+    return;
   }
+  if (matchingKeys.length > 1) {
+    reasons.push("duplicate keyId/keyVersion entries in trusted key registry");
+    return;
+  }
+  const keyEntry = matchingKeys[0]!;
+  if (
+    keyEntry.protectionLevel === "LOCAL_DEV_SOFTWARE" &&
+    (allowLocalDevTrust !== true || trustProfile !== "local-undeployed-dev")
+  ) {
+    reasons.push(
+      "LOCAL_DEV_SOFTWARE signing key requires local-undeployed-dev trustProfile and explicit allowLocalDevTrust=true",
+    );
+  }
+  if (keyEntry.algorithm !== packet.signatureAlgorithm) {
+    reasons.push("signatureAlgorithm does not match key registry algorithm");
+  }
+  if (Number.isFinite(anchorMs)) {
+    checkKeyLifecycle(keyEntry, anchorMs, reasons);
+  }
+  if (
+    canonicalClaims === null ||
+    !verifyCryptographicSignature(packet, keyEntry, canonicalClaims)
+  ) {
+    reasons.push("cryptographic signature verification failed");
+  }
+}
 
+function verifyMerkleProofSection(
+  merkleProof: MerkleInclusionProof,
+  canonicalClaims: string | null,
+  trustedRoot: string,
+  reasons: string[],
+): void {
+  if (!isPlainRecord(merkleProof)) {
+    reasons.push("merkleProof must be a JSON object");
+    return;
+  }
   if (canonicalClaims !== null) {
     const expectedLeaf = hashMerkleLeaf(canonicalClaims);
-    if (packet.merkleProof.leafHash !== expectedLeaf) {
+    if (merkleProof.leafHash !== expectedLeaf) {
       reasons.push("merkleProof.leafHash does not match canonical claims");
     }
   }
-  if (packet.merkleProof.root !== packet.trustedCheckpointRoot) {
+  if (merkleProof.root !== trustedRoot) {
     reasons.push(
       "merkleProof.root does not match trusted finalized checkpoint",
     );
   }
-  if (!verifyInclusionProof(packet.merkleProof)) {
+  if (!verifyInclusionProof(merkleProof)) {
     reasons.push("merkle inclusion proof failed verification");
   }
+}
 
+export function verifySignedEvidencePacket(
+  packet: SignedEvidencePacket,
+  keyRegistry: readonly KeyRegistryEntry[],
+  options?: {
+    readonly allowLocalDevTrust?: boolean;
+    readonly trustProfile?: TrustProfile;
+  },
+): VerificationResult {
+  const reasons: string[] = [];
+  if (!isPlainRecord(packet)) {
+    return { ok: false, reasons: ["packet must be a JSON object"] };
+  }
+  if (!Array.isArray(keyRegistry)) {
+    return { ok: false, reasons: ["keyRegistry must be an array"] };
+  }
+  const anchorMs =
+    typeof packet.anchorFinalizedAt === "string"
+      ? parseStrictIsoUtc(packet.anchorFinalizedAt)
+      : NaN;
+  if (!Number.isFinite(anchorMs)) {
+    reasons.push("invalid anchorFinalizedAt UTC ISO-8601 timestamp");
+  }
+  const hasClaimsObj = validateEvidenceClaimsFields(packet.claims, reasons);
+
+  let canonicalClaims: string | null = null;
+  if (hasClaimsObj) {
+    try {
+      canonicalClaims = canonicalizeJson(packet.claims);
+    } catch (error) {
+      reasons.push(
+        `claims canonicalization failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  checkRegistryAndSignature({
+    packet,
+    keyRegistry,
+    canonicalClaims,
+    anchorMs,
+    ...(options?.allowLocalDevTrust !== undefined
+      ? { allowLocalDevTrust: options.allowLocalDevTrust }
+      : {}),
+    ...(options?.trustProfile !== undefined
+      ? { trustProfile: options.trustProfile }
+      : {}),
+    reasons,
+  });
+
+  verifyMerkleProofSection(
+    packet.merkleProof,
+    canonicalClaims,
+    packet.trustedCheckpointRoot,
+    reasons,
+  );
+  return { ok: reasons.length === 0, reasons };
+}
+
+function validateTrustedCheckpoint(
+  trusted: TrustedCheckpoint,
+  allowLocalDevTrust: boolean,
+  reasons: string[],
+): void {
+  if (trusted.trustProfile === "local-undeployed-dev") {
+    if (!allowLocalDevTrust) {
+      reasons.push(
+        "local-undeployed-dev trust profile requires explicit allowLocalDevTrust=true",
+      );
+    }
+  } else if (trusted.trustProfile !== "finalized-network") {
+    const profileDesc =
+      typeof trusted.trustProfile === "string"
+        ? `"${trusted.trustProfile}"`
+        : "non-string value";
+    reasons.push(`unsupported trustedCheckpoint.trustProfile: ${profileDesc}`);
+  }
+  if (typeof trusted.networkId !== "string" || !trusted.networkId.trim()) {
+    reasons.push("trustedCheckpoint.networkId must be a non-empty string");
+  }
+  if (
+    typeof trusted.contractAddress !== "string" ||
+    !trusted.contractAddress.trim()
+  ) {
+    reasons.push(
+      "trustedCheckpoint.contractAddress must be a non-empty string",
+    );
+  }
+  if (typeof trusted.txId !== "string" || !trusted.txId.trim()) {
+    reasons.push("trustedCheckpoint.txId must be a non-empty string");
+  }
+  if (
+    !Number.isSafeInteger(trusted.batchSequence) ||
+    trusted.batchSequence < 1
+  ) {
+    reasons.push(
+      "trustedCheckpoint.batchSequence must be a positive safe integer",
+    );
+  }
+  if (!Number.isSafeInteger(trusted.blockHeight) || trusted.blockHeight < 0) {
+    reasons.push(
+      "trustedCheckpoint.blockHeight must be a non-negative safe integer",
+    );
+  }
+  if (
+    typeof trusted.merkleRoot !== "string" ||
+    !HEX_64_RE.test(trusted.merkleRoot)
+  ) {
+    reasons.push("trustedCheckpoint.merkleRoot must be 64 lowercase hex chars");
+  }
+  if (
+    typeof trusted.verifierKeyHash !== "string" ||
+    !HEX_64_RE.test(trusted.verifierKeyHash)
+  ) {
+    reasons.push(
+      "trustedCheckpoint.verifierKeyHash must be 64 lowercase hex chars",
+    );
+  }
+  const anchoredMs =
+    typeof trusted.anchoredAt === "string"
+      ? parseStrictIsoUtc(trusted.anchoredAt)
+      : NaN;
+  const finalizedMs =
+    typeof trusted.finalizedAt === "string"
+      ? parseStrictIsoUtc(trusted.finalizedAt)
+      : NaN;
+  if (!Number.isFinite(anchoredMs)) {
+    reasons.push("invalid trustedCheckpoint.anchoredAt UTC ISO-8601 timestamp");
+  }
+  if (
+    Number.isFinite(anchoredMs) &&
+    Number.isFinite(finalizedMs) &&
+    anchoredMs > finalizedMs
+  ) {
+    reasons.push("trustedCheckpoint.anchoredAt cannot exceed finalizedAt");
+  }
+}
+
+function checkTrustedCheckpointBinding(
+  packetAnchor: TrustedCheckpoint,
+  trusted: TrustedCheckpoint,
+  reasons: string[],
+): void {
+  const bindings: readonly [string, unknown, unknown][] = [
+    ["networkId", packetAnchor.networkId, trusted.networkId],
+    ["trustProfile", packetAnchor.trustProfile, trusted.trustProfile],
+    ["contractAddress", packetAnchor.contractAddress, trusted.contractAddress],
+    ["batchSequence", packetAnchor.batchSequence, trusted.batchSequence],
+    ["merkleRoot", packetAnchor.merkleRoot, trusted.merkleRoot],
+    ["anchoredAt", packetAnchor.anchoredAt, trusted.anchoredAt],
+    ["finalizedAt", packetAnchor.finalizedAt, trusted.finalizedAt],
+    ["blockHeight", packetAnchor.blockHeight, trusted.blockHeight],
+    ["txId", packetAnchor.txId, trusted.txId],
+    ["verifierKeyHash", packetAnchor.verifierKeyHash, trusted.verifierKeyHash],
+  ];
+  for (const [field, actual, expected] of bindings) {
+    if (actual !== expected) {
+      reasons.push(`anchor.${field} does not match trusted checkpoint`);
+    }
+  }
+}
+
+/**
+ * Verifies a finalized `seraph.audit-packet/v1` against independently supplied
+ * key-registry and finalized-checkpoint trust inputs. A packet can never
+ * authenticate itself by supplying its own root, key registry, or finality.
+ */
+export function verifyAuditPacket(
+  packet: AuditPacket,
+  trustInputs: VerificationTrustInputs,
+): VerificationResult {
+  const reasons: string[] = [];
+  if (!isPlainRecord(packet)) {
+    return { ok: false, reasons: ["packet must be a JSON object"] };
+  }
+  if (
+    !isPlainRecord(trustInputs) ||
+    !isPlainRecord(trustInputs.trustedCheckpoint)
+  ) {
+    return { ok: false, reasons: ["trustedCheckpoint must be a JSON object"] };
+  }
+  if (!Array.isArray(trustInputs.keyRegistry)) {
+    return { ok: false, reasons: ["keyRegistry must be an array"] };
+  }
+  if (packet.schemaVersion !== "seraph.audit-packet/v1") {
+    reasons.push("unsupported audit packet schemaVersion");
+  }
+  if (packet.batchStatus !== "finalized") {
+    reasons.push("audit packet batchStatus must be finalized");
+  }
+  if (typeof packet.batchId !== "string" || !packet.batchId.trim()) {
+    reasons.push("audit packet batchId must be a non-empty string");
+  }
+  if (
+    typeof packet.attestationId !== "string" ||
+    !packet.attestationId.trim()
+  ) {
+    reasons.push("audit packet attestationId must be a non-empty string");
+  }
+
+  const trusted = trustInputs.trustedCheckpoint;
+  const allowLocalDev = trustInputs.allowLocalDevTrust === true;
+  validateTrustedCheckpoint(trusted, allowLocalDev, reasons);
+  if (!isPlainRecord(packet.anchor)) {
+    reasons.push("audit packet anchor must be a JSON object");
+  } else {
+    checkTrustedCheckpointBinding(packet.anchor, trusted, reasons);
+  }
+
+  const inner = verifySignedEvidencePacket(
+    {
+      claims: packet.claims,
+      signatureAlgorithm: packet.signatureAlgorithm,
+      signatureEncoding: packet.signatureEncoding,
+      signatureBase64: packet.signatureBase64,
+      merkleProof: packet.merkleProof,
+      anchorFinalizedAt: trusted.finalizedAt,
+      trustedCheckpointRoot: trusted.merkleRoot,
+    },
+    trustInputs.keyRegistry,
+    {
+      allowLocalDevTrust: allowLocalDev,
+      trustProfile: trusted.trustProfile,
+    },
+  );
+  reasons.push(...inner.reasons);
   return { ok: reasons.length === 0, reasons };
 }
