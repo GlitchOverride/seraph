@@ -17,6 +17,8 @@
     "lint": "eslint . --no-fix --no-inline-config --max-warnings 0",
     "typecheck": "tsc --project tsconfig.json --pretty false",
     "test": "node --test verifier/test/*.test.ts sdk/typescript/test/*.test.ts",
+    "rust:build": "cargo build --manifest-path cli/Cargo.toml --locked --bin seraph",
+    "test:parity": "npm run rust:build && SERAPH_REQUIRE_RUST_CLI=1 SERAPH_CLI_BIN=cli/target/debug/seraph node --test verifier/test/*.test.ts sdk/typescript/test/*.test.ts",
     "rust:fmt:check": "cargo fmt --manifest-path cli/Cargo.toml --all -- --check",
     "rust:clippy": "cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings",
     "rust:test": "cargo test --manifest-path cli/Cargo.toml --locked"

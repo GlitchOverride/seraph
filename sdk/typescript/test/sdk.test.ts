@@ -497,13 +497,175 @@ describe("@seraph-labs/sdk client, blinding, and offline audit-packet verificati
     assert.throws(() => htmlClient.getBatch("   "), /non-empty/);
   });
 
-  it("matches built Rust CLI on raw JSON for RFC 8785 Appendix B numeric claims and checkpoint integer bounds (P1/P2)", () => {
+  it("enforces RFC 8785 numeric claims and checkpoint safe-integer bounds in TypeScript (P1/P2)", () => {
+    const signer = createLocalDevP256Signer({
+      allowLocalDevSigner: true,
+      keyId: "ts-num-k",
+      keyVersion: "1",
+    });
+    const registry: readonly KeyRegistryEntry[] = [
+      {
+        keyId: "ts-num-k",
+        keyVersion: "1",
+        algorithm: "ES256",
+        publicKeyPem: signer.publicKeyPem,
+        validFrom: "2026-01-01T00:00:00Z",
+        protectionLevel: "LOCAL_DEV_SOFTWARE",
+      },
+    ];
+    const baseClaims = {
+      tenantCommitment: "aa".repeat(32),
+      runId: "r-ts-num",
+      policyCommitment: "bb".repeat(32),
+      modelCommitment: "cc".repeat(32),
+      redactionCommitment: "dd".repeat(32),
+      evidenceDigest: "ee".repeat(32),
+      signerId: "s",
+      keyId: "ts-num-k",
+      keyVersion: "1",
+      authorizationRef: "a",
+      issuedAt: "2026-12-02T19:00:00Z",
+    };
+    const makeSigned = (
+      claimsObj: typeof baseClaims & { x?: number },
+      cpOverrides: Partial<TrustedCheckpoint> = {},
+    ) => {
+      const root = hashMerkleLeaf(canonicalizeJson(claimsObj));
+      const cp: TrustedCheckpoint = {
+        networkId: "undeployed",
+        trustProfile: "local-undeployed-dev",
+        contractAddress: "ab".repeat(32),
+        batchSequence: 1,
+        merkleRoot: root,
+        anchoredAt: "2026-12-02T19:05:00Z",
+        finalizedAt: "2026-12-02T19:05:18Z",
+        blockHeight: 15,
+        txId: "cd".repeat(32),
+        verifierKeyHash: VK_HASH,
+        ...cpOverrides,
+      };
+      const pkt: AuditPacket = {
+        schemaVersion: "seraph.audit-packet/v1",
+        batchId: "b",
+        batchStatus: "finalized",
+        attestationId: "a",
+        ...signer.signClaims(claimsObj),
+        merkleProof: {
+          schemaVersion: "seraph.merkle-proof/v1",
+          leafHash: root,
+          leafIndex: 0,
+          treeSize: 1,
+          root,
+          steps: [],
+        },
+        anchor: cp,
+      };
+      return { pkt, cp };
+    };
+
+    const control = makeSigned({ ...baseClaims, x: 9.999999999999996e22 });
+    assert.equal(
+      verifyAuditPacket(control.pkt, {
+        keyRegistry: registry,
+        trustedCheckpoint: control.cp,
+        allowLocalDevTrust: true,
+      }).ok,
+      true,
+    );
+    const altered = verifyAuditPacket(
+      {
+        ...control.pkt,
+        claims: {
+          ...control.pkt.claims,
+          x: 9.999999999999997e22,
+        } as typeof baseClaims,
+      },
+      {
+        keyRegistry: registry,
+        trustedCheckpoint: control.cp,
+        allowLocalDevTrust: true,
+      },
+    );
+    assert.equal(altered.ok, false);
+    assert.match(altered.reasons.join("\n"), /signature/i);
+    assert.match(altered.reasons.join("\n"), /leafHash|merkle/i);
+
+    const safeMax = makeSigned(baseClaims, {
+      blockHeight: Number.MAX_SAFE_INTEGER,
+      batchSequence: Number.MAX_SAFE_INTEGER,
+    });
+    assert.equal(
+      verifyAuditPacket(safeMax.pkt, {
+        keyRegistry: registry,
+        trustedCheckpoint: safeMax.cp,
+        allowLocalDevTrust: true,
+      }).ok,
+      true,
+    );
+
+    const unsafeHeight = makeSigned(baseClaims, {
+      blockHeight: Number.MAX_SAFE_INTEGER + 1,
+    });
+    const heightRes = verifyAuditPacket(unsafeHeight.pkt, {
+      keyRegistry: registry,
+      trustedCheckpoint: unsafeHeight.cp,
+      allowLocalDevTrust: true,
+    });
+    assert.equal(heightRes.ok, false);
+    assert.match(heightRes.reasons.join("\n"), /blockHeight/);
+
+    const unsafeSeq = makeSigned(baseClaims, {
+      batchSequence: Number.MAX_SAFE_INTEGER + 1,
+    });
+    const seqRes = verifyAuditPacket(unsafeSeq.pkt, {
+      keyRegistry: registry,
+      trustedCheckpoint: unsafeSeq.cp,
+      allowLocalDevTrust: true,
+    });
+    assert.equal(seqRes.ok, false);
+    assert.match(seqRes.reasons.join("\n"), /batchSequence/);
+  });
+
+  it("matches candidate Rust CLI on raw JSON for RFC 8785 Appendix B numeric claims and checkpoint integer bounds (P1/P2)", (t) => {
+    const requireCli = process.env["SERAPH_REQUIRE_RUST_CLI"] === "1";
+    const configuredBin = process.env["SERAPH_CLI_BIN"];
+    if (!requireCli && !configuredBin) {
+      t.skip(
+        "Rust CLI parity integration test requires SERAPH_REQUIRE_RUST_CLI=1 (run `npm run test:parity` to build and require the candidate CLI)",
+      );
+      return;
+    }
+
     const repoRoot = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
       "../../..",
     );
-    const cliBin = path.join(repoRoot, "cli/target/debug/seraph");
-    const hasCli = fs.existsSync(cliBin);
+    const cliBin = configuredBin
+      ? path.resolve(repoRoot, configuredBin)
+      : path.join(repoRoot, "cli/target/debug/seraph");
+    assert.ok(
+      fs.existsSync(cliBin) && fs.statSync(cliBin).isFile(),
+      `Candidate Rust CLI binary not found at ${cliBin}; run \`npm run rust:build\` or \`npm run test:parity\``,
+    );
+
+    // Confirm candidate binary spawns cleanly before running parity assertions.
+    const versionProc = spawnSync(cliBin, ["--version"], { encoding: "utf8" });
+    assert.equal(
+      versionProc.error,
+      undefined,
+      `Failed to spawn Rust CLI: ${String(versionProc.error)}`,
+    );
+    assert.equal(
+      versionProc.signal,
+      null,
+      `Rust CLI terminated by signal ${String(versionProc.signal)}`,
+    );
+    assert.equal(
+      versionProc.status,
+      0,
+      `Rust CLI --version failed (${String(versionProc.status)}): ${versionProc.stderr}`,
+    );
+    assert.match(versionProc.stdout.trim(), /^seraph \d+\.\d+\.\d+/);
 
     const signer = createLocalDevP256Signer({
       allowLocalDevSigner: true,
@@ -542,7 +704,13 @@ describe("@seraph-labs/sdk client, blinding, and offline audit-packet verificati
       const verifyBoth = (
         packetObj: AuditPacket,
         cpObj: TrustedCheckpoint,
-        expectedOk: boolean,
+        expected:
+          | { readonly ok: true }
+          | {
+              readonly ok: false;
+              readonly tsPatterns: readonly RegExp[];
+              readonly rustPatterns: readonly RegExp[];
+            },
         label: string,
       ) => {
         const tsRes = verifyAuditPacket(packetObj, {
@@ -552,40 +720,76 @@ describe("@seraph-labs/sdk client, blinding, and offline audit-packet verificati
         });
         assert.equal(
           tsRes.ok,
-          expectedOk,
+          expected.ok,
           `TS mismatch on ${label}: ${tsRes.reasons.join("; ")}`,
         );
-        if (hasCli) {
-          const pktPath = path.join(tmpDir, "packet.json");
-          const cpPath = path.join(tmpDir, "checkpoint.json");
-          fs.writeFileSync(pktPath, JSON.stringify(packetObj));
-          fs.writeFileSync(cpPath, JSON.stringify(cpObj));
-          const proc = spawnSync(
-            cliBin,
-            [
-              "verify",
-              "--packet",
-              pktPath,
-              "--key-registry",
-              regPath,
-              "--checkpoint",
-              cpPath,
-              "--allow-local-dev-trust",
-            ],
-            { encoding: "utf8" },
-          );
-          if (expectedOk) {
-            assert.equal(
-              proc.status,
-              0,
-              `Rust CLI rejected ${label}: ${proc.stderr}`,
+        if (!expected.ok) {
+          const tsJoined = tsRes.reasons.join("\n");
+          for (const pattern of expected.tsPatterns) {
+            assert.match(
+              tsJoined,
+              pattern,
+              `TS rejection on ${label} missing ${String(pattern)}: ${tsJoined}`,
             );
-            assert.equal(proc.stdout.trim(), "VERIFIED");
-          } else {
-            assert.notEqual(
-              proc.status,
-              0,
-              `Rust CLI unexpectedly accepted ${label}`,
+          }
+        }
+
+        const pktPath = path.join(tmpDir, "packet.json");
+        const cpPath = path.join(tmpDir, "checkpoint.json");
+        fs.writeFileSync(pktPath, JSON.stringify(packetObj));
+        fs.writeFileSync(cpPath, JSON.stringify(cpObj));
+        const proc = spawnSync(
+          cliBin,
+          [
+            "verify",
+            "--packet",
+            pktPath,
+            "--key-registry",
+            regPath,
+            "--checkpoint",
+            cpPath,
+            "--allow-local-dev-trust",
+          ],
+          { encoding: "utf8" },
+        );
+        assert.equal(
+          proc.error,
+          undefined,
+          `Rust CLI spawn error on ${label}: ${String(proc.error)}`,
+        );
+        assert.equal(
+          proc.signal,
+          null,
+          `Rust CLI terminated by signal on ${label}: ${String(proc.signal)}`,
+        );
+        if (expected.ok) {
+          assert.equal(
+            proc.status,
+            0,
+            `Rust CLI rejected ${label} (exit=${String(proc.status)}): ${proc.stderr}`,
+          );
+          assert.equal(proc.stdout.trim(), "VERIFIED");
+        } else {
+          assert.equal(
+            proc.status,
+            1,
+            `Rust CLI expected verification exit=1 on ${label}, got ${String(proc.status)} (stderr=${proc.stderr})`,
+          );
+          assert.equal(
+            proc.stdout.trim(),
+            "",
+            `Rust CLI unexpected stdout on negative ${label}: ${proc.stdout}`,
+          );
+          assert.match(
+            proc.stderr,
+            /^FAILED:\n- /,
+            `Rust CLI did not emit structured verification failure on ${label}: ${proc.stderr}`,
+          );
+          for (const pattern of expected.rustPatterns) {
+            assert.match(
+              proc.stderr,
+              pattern,
+              `Rust CLI rejection on ${label} missing ${String(pattern)}: ${proc.stderr}`,
             );
           }
         }
@@ -630,11 +834,21 @@ describe("@seraph-labs/sdk client, blinding, and offline audit-packet verificati
 
       // 1. Ordinary string-only packet passes both.
       const ordinary = makeSigned(baseClaims);
-      verifyBoth(ordinary.pkt, ordinary.cp, true, "ordinary string-only");
+      verifyBoth(
+        ordinary.pkt,
+        ordinary.cp,
+        { ok: true },
+        "ordinary string-only",
+      );
 
-      // 2. PM review control: 9.999999999999996e22 passes both; altered 9.999999999999997e22 fails BOTH!
+      // 2. PM review control: 9.999999999999996e22 passes both; altered 9.999999999999997e22 fails BOTH for signature + leaf reasons!
       const control = makeSigned({ ...baseClaims, x: 9.999999999999996e22 });
-      verifyBoth(control.pkt, control.cp, true, "signed 9.999999999999996e22");
+      verifyBoth(
+        control.pkt,
+        control.cp,
+        { ok: true },
+        "signed 9.999999999999996e22",
+      );
       verifyBoth(
         {
           ...control.pkt,
@@ -644,29 +858,48 @@ describe("@seraph-labs/sdk client, blinding, and offline audit-packet verificati
           } as typeof baseClaims,
         },
         control.cp,
-        false,
+        {
+          ok: false,
+          tsPatterns: [/signature/i, /leafHash|merkle/i],
+          rustPatterns: [
+            /cryptographic signature verification failed/,
+            /leafHash|merkle/i,
+          ],
+        },
         "altered 9.999999999999997e22",
       );
 
-      // 3. All 19 finite RFC 8785 Appendix B boundary vectors signed by TS verify in built Rust CLI!
+      // 3. Finite RFC 8785 Appendix B boundary vectors (including negatives and ties) signed by TS verify in candidate Rust CLI.
       const appendixBVectors = [
-        0, -0, 5e-324, 2.225073858507201e-308, 2.2250738585072014e-308,
-        0.00000099999999999999995, 9.999999999999997e-7, 0.000001, 0.002, 1e-27,
-        1.0, 4.5, 333333333.33333329, 9007199254740991, 9007199254740992,
-        999999999999999900000, 9.999999999999996e22, 9.999999999999997e22,
-        1.0000000000000001e23, 1e30, 1.7976931348623157e308,
+        0, -0, 5e-324, -5e-324, 2.225073858507201e-308, 2.2250738585072014e-308,
+        0.00000099999999999999995, 0.0000009999999999999999,
+        9.999999999999997e-7, 0.000001, 0.002, 1e-27, 1.0, -1.0, 4.5,
+        333333333.33333329, -333333333.33333329, 9007199254740991,
+        -9007199254740991, 9007199254740992, 1e20, 1e21, 999999999999999900000,
+        9.999999999999996e22, 9.999999999999997e22, 1.0000000000000001e23, 1e30,
+        1.7976931348623157e308, -1.7976931348623157e308,
       ];
       for (const val of appendixBVectors) {
         const vec = makeSigned({ ...baseClaims, x: val });
-        verifyBoth(vec.pkt, vec.cp, true, `RFC 8785 vector ${String(val)}`);
+        verifyBoth(
+          vec.pkt,
+          vec.cp,
+          { ok: true },
+          `RFC 8785 vector ${String(val)}`,
+        );
       }
 
-      // 4. Checkpoint safe-integer boundary parity in both TS and built Rust CLI.
+      // 4. Checkpoint safe-integer boundary parity in both TS and candidate Rust CLI.
       const safeMax = makeSigned(baseClaims, {
         blockHeight: Number.MAX_SAFE_INTEGER,
         batchSequence: Number.MAX_SAFE_INTEGER,
       });
-      verifyBoth(safeMax.pkt, safeMax.cp, true, "checkpoint MAX_SAFE_INTEGER");
+      verifyBoth(
+        safeMax.pkt,
+        safeMax.cp,
+        { ok: true },
+        "checkpoint MAX_SAFE_INTEGER",
+      );
 
       const unsafeHeight = makeSigned(baseClaims, {
         blockHeight: Number.MAX_SAFE_INTEGER + 1,
@@ -674,7 +907,13 @@ describe("@seraph-labs/sdk client, blinding, and offline audit-packet verificati
       verifyBoth(
         unsafeHeight.pkt,
         unsafeHeight.cp,
-        false,
+        {
+          ok: false,
+          tsPatterns: [/blockHeight/],
+          rustPatterns: [
+            /trustedCheckpoint\.blockHeight must be in \[0, 9007199254740991\]/,
+          ],
+        },
         "checkpoint blockHeight=2^53",
       );
 
@@ -684,7 +923,13 @@ describe("@seraph-labs/sdk client, blinding, and offline audit-packet verificati
       verifyBoth(
         unsafeSeq.pkt,
         unsafeSeq.cp,
-        false,
+        {
+          ok: false,
+          tsPatterns: [/batchSequence/],
+          rustPatterns: [
+            /trustedCheckpoint\.batchSequence must be in \[1, 9007199254740991\]/,
+          ],
+        },
         "checkpoint batchSequence=2^53",
       );
     } finally {
