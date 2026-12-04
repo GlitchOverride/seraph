@@ -2,7 +2,7 @@
 
 ## Repository Boundary
 
-- `GlitchOverride/seraph` is **PUBLIC**. Verify remote visibility (`gh repo view --json visibility`) before pushing.
+- `seraphlabs-dev/seraph` is **PUBLIC**. Verify remote visibility (`gh repo view --json visibility`) before pushing.
 - Never commit private backend services, DUST sponsor wallet state, KMS credentials or resource ARNs, Compact witnesses, private state, Midnight viewing keys (`mn_shield-esk*`), `.prover` proving material, raw AI prompts/outputs, customer PII, or private deployment configuration.
 - Contract addresses and verification material enter this repository only via allowlisted, release-bound, SHA-256-verified export manifests from `seraph-core`. Never invent deployed addresses.
 
