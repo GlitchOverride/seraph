@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.seraphlabs-dev/seraph",
   "title": "Seraph Compliance Evidence MCP Server (Template - Unpublished)",
-  "description": "Public MCP registry metadata template for Seraph AI compliance-evidence attestation, verification, and audit-packet export over Streamable HTTP with OAuth 2.1.",
+  "description": "Unpublished MCP template for Seraph AI compliance attestation, proof verification, and export.",
   "repository": {
     "url": "https://github.com/seraphlabs-dev/seraph",
     "source": "github"
