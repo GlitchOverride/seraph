@@ -383,10 +383,26 @@ describe("public artifact consumer boundary and MCP schema sanity", () => {
 
     const serverTemplate = JSON.parse(
       fs.readFileSync(path.join(repoRoot, "mcp/server.template.json"), "utf8"),
-    ) as { $schema: string; remotes: Array<{ type: string }> };
+    ) as {
+      $schema: string;
+      name: string;
+      description: string;
+      repository: { url: string };
+      remotes: Array<{ type: string }>;
+    };
     assert.equal(
       serverTemplate.$schema,
       "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+    );
+    assert.equal(serverTemplate.name, "io.github.seraphlabs-dev/seraph");
+    assert.equal(
+      serverTemplate.repository.url,
+      "https://github.com/seraphlabs-dev/seraph",
+    );
+    assert.ok(
+      serverTemplate.description.length >= 1 &&
+        serverTemplate.description.length <= 100,
+      `MCP server.schema.json (2025-12-11) caps description at 100 chars (got ${serverTemplate.description.length})`,
     );
     assert.equal(serverTemplate.remotes[0]?.type, "streamable-http");
   });
